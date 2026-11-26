@@ -5,7 +5,6 @@ import copy
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 
 import jsonschema
 import pytest
@@ -17,6 +16,7 @@ from geographer.pipeline import ingest
 from geographer.receipts import (
     build_not_applicable_receipt,
     build_refusal_receipt,
+    classify_paper_coverage,
     load_receipt_schema,
     validate_receipt,
 )
@@ -36,7 +36,7 @@ def test_v12_receipt_schemas_and_fixtures_are_valid():
     for kind in ("graph_building", "paper_import"):
         jsonschema.Draft202012Validator.check_schema(load_receipt_schema(kind))
     fixture_files = sorted(FIXTURES.glob("*.json"))
-    assert len(fixture_files) == 9
+    assert len(fixture_files) == 11
     for path in fixture_files:
         payload = json.loads(path.read_text(encoding="utf-8"))
         validate_receipt(payload)
@@ -99,6 +99,39 @@ def test_status_invariants_keep_complete_partial_refused_and_not_applicable_dist
     paper_refused = build_refusal_receipt("paper_import", "PAPER_SCOPE", "outside graph scope")
     assert paper_refused["status"] == "refused" and paper_refused["published"] is False
     validate_receipt(paper_refused)
+
+    # Reject complete paper receipts that mask unknown page count, unknown coverage, or missing extraction.
+    paper_complete = json.loads((FIXTURES / "paper-import.complete.json").read_text(encoding="utf-8"))
+
+    unknown_pages = copy.deepcopy(paper_complete)
+    unknown_pages["counts"]["page_count"] = None
+    unknown_pages["content_coverage"]["page_count_known"] = False
+    with pytest.raises(jsonschema.ValidationError):
+        validate_receipt(unknown_pages)
+
+    unknown_cov = copy.deepcopy(paper_complete)
+    unknown_cov["content_coverage"]["basis"] = "coverage_unknown"
+    with pytest.raises(jsonschema.ValidationError):
+        validate_receipt(unknown_cov)
+
+    single_unconfirmed = copy.deepcopy(paper_complete)
+    single_unconfirmed["counts"].update(page_count=1, claims=0, concepts=0)
+    single_unconfirmed["content_coverage"].update(readable_words=20, reading_status=None)
+    with pytest.raises(jsonschema.ValidationError):
+        validate_receipt(single_unconfirmed)
+
+    multi_empty = copy.deepcopy(paper_complete)
+    multi_empty["counts"].update(page_count=2, claims=0, concepts=0)
+    multi_empty["content_coverage"].update(readable_words=120, reading_status="complete")
+    with pytest.raises(jsonschema.ValidationError):
+        validate_receipt(multi_empty)
+
+    status, cov, reasons = classify_paper_coverage(
+        page_count=None, readable_words=0, claims_count=0, concepts_count=0
+    )
+    assert status == "partial"
+    assert cov["basis"] == "coverage_unknown" and cov["page_count_known"] is False
+    assert any("COVERAGE_UNKNOWN" in r for r in reasons)
 
 
 def test_parse_failure_is_partial_and_coverage_matches_parse_log(tmp_path):
@@ -222,7 +255,40 @@ def test_changed_entity_ids_tracks_added_changed_and_deleted_entities(tmp_path):
         cat.close()
 
 
-def test_paper_import_receipt_reports_document_id_source_identity_and_empty_partial(artifact, tmp_path):
+def _make_paper_artifact(
+    base_data: dict,
+    *,
+    tmp_path: Path,
+    derived: Path,
+    library: Path,
+    stem: str,
+    pages: list[str],
+    sections: list[dict],
+    coverage_extra: dict | None = None,
+) -> Path:
+    data = copy.deepcopy(base_data)
+    orig = tmp_path / f"{stem}.pdf"
+    orig.write_bytes(f"%PDF-1.4\n{stem}\n".encode("utf-8"))
+    conv = library / ".librarian/conversions" / f"{stem}.md"
+    conv_text = "\n\n".join(f"[page {idx}]\n{text}".rstrip() for idx, text in enumerate(pages, 1))
+    conv.write_text(conv_text, encoding="utf-8")
+    orig_sha = hashlib.sha256(orig.read_bytes()).hexdigest()
+    conv_sha = hashlib.sha256(conv.read_bytes()).hexdigest()
+    data["file_path"] = orig.as_posix()
+    data["source_sha256"] = orig_sha
+    data["page_count"] = len(pages)
+    data["metadata"]["title"] = f"Title for {stem}"
+    data["original"] = {"path": str(orig), "sha256": orig_sha, "authorship": "third_party"}
+    data["conversion"] = {"path": conv.as_posix(), "sha256": conv_sha, "authorship": "generated"}
+    data["sections"] = sections
+    if coverage_extra:
+        data["coverage"] = {**data["coverage"], **coverage_extra}
+    artifact_path = derived / f"{stem}.nodes.json"
+    artifact_path.write_text(json.dumps(data), encoding="utf-8")
+    return artifact_path
+
+
+def test_paper_import_receipt_distinguishes_known_empty_unknown_coverage_and_missing_extraction(artifact, tmp_path):
     _, _, data = artifact
     library = tmp_path / "library"
     derived = library / ".librarian/derived/paper-graph"
@@ -261,54 +327,121 @@ def test_paper_import_receipt_reports_document_id_source_identity_and_empty_part
         )
         res = publish(catalog, req)
         validate_receipt(res["receipt"])
-        assert res["status"] == "complete"
+        assert res["status"] == "complete" and res["published"] is True
+        assert res["content_coverage"]["basis"] == "extracted_content"
         assert res["document_id"] == "doc:1"
         assert res["cite_as"] == "papers/doc:1"
         assert res["source_identity"]["source_note_id"] == "Sources/Fixture Paper.md"
         assert res["source_identity"]["artifact_sha256"] == req["artifact_sha256"]
         assert res["counts"]["claims"] >= 1 and res["counts"]["concepts"] >= 1
 
-        # Multi-page paper with 0 claims and 0 concepts is partial, not complete.
-        empty_data = copy.deepcopy(data)
-        empty_orig = tmp_path / "empty_paper.pdf"
-        empty_orig.write_bytes(b"%PDF-1.4\nempty fixture\n")
-        empty_conv = library / ".librarian/conversions/empty.md"
-        empty_conv.write_text("[page 1]\nPage one text\n\n[page 2]\nPage two text\n", encoding="utf-8")
-        empty_sha = hashlib.sha256(empty_orig.read_bytes()).hexdigest()
-        conv_sha = hashlib.sha256(empty_conv.read_bytes()).hexdigest()
-        empty_data["file_path"] = empty_orig.as_posix()
-        empty_data["source_sha256"] = empty_sha
-        empty_data["page_count"] = 2
-        empty_data["metadata"]["title"] = "Multi-page empty claims paper"
-        empty_data["original"] = {"path": str(empty_orig), "sha256": empty_sha, "authorship": "third_party"}
-        empty_data["conversion"] = {"path": empty_conv.as_posix(), "sha256": conv_sha, "authorship": "generated"}
-        empty_data["sections"] = [
-            {
-                "position": 0,
-                "heading": "Body",
-                "section_type": "body",
-                "page_start": 1,
-                "page_end": 2,
-                "text": "Page one text\n\nPage two text",
-                "word_count": 6,
-                "claims": [],
-                "concepts": [],
-            }
-        ]
-        empty_path = derived / "empty.nodes.json"
-        empty_path.write_text(json.dumps(empty_data), encoding="utf-8")
-        empty_res = publish(
-            catalog,
-            dict(
-                library=str(library),
-                graph_label="papers",
-                artifact=str(empty_path),
-                artifact_sha256=hashlib.sha256(empty_path.read_bytes()).hexdigest(),
-            ),
+        # Zero concepts with extracted claims (multi-page) remains complete.
+        claims_only = _make_paper_artifact(
+            data, tmp_path=tmp_path, derived=derived, library=library, stem="claims_only",
+            pages=["Page one text", "Page two text"],
+            sections=[{
+                "position": 0, "heading": "Body", "section_type": "body", "page_start": 1, "page_end": 2,
+                "text": "Page one text\n\nPage two text", "word_count": 6,
+                "claims": [{"text": "Claim without concept tags.", "claim_type": "finding"}], "concepts": [],
+            }],
         )
-        validate_receipt(empty_res["receipt"])
-        assert empty_res["status"] == "partial"
-        assert empty_res["counts"]["claims"] == 0 and empty_res["counts"]["concepts"] == 0
-        assert any("EMPTY_PAPER_CONTENT" in r for r in empty_res["status_reasons"])
+        claims_only_res = publish(catalog, dict(
+            library=str(library), graph_label="papers", artifact=str(claims_only),
+            artifact_sha256=hashlib.sha256(claims_only.read_bytes()).hexdigest(),
+        ))
+        validate_receipt(claims_only_res["receipt"])
+        assert claims_only_res["status"] == "complete" and claims_only_res["published"] is True
+        assert claims_only_res["counts"]["concepts"] == 0 and claims_only_res["counts"]["claims"] == 1
+
+        # Single-page note with extracted claim and 0 concepts remains complete.
+        one_page_claim = _make_paper_artifact(
+            data, tmp_path=tmp_path, derived=derived, library=library, stem="one_page_claim",
+            pages=["Single page finding."],
+            sections=[{
+                "position": 0, "heading": "Note", "section_type": "body", "page_start": 1, "page_end": 1,
+                "text": "Single page finding.", "word_count": 3,
+                "claims": [{"text": "Concise single-page claim.", "claim_type": "finding"}], "concepts": [],
+            }],
+        )
+        one_page_claim_res = publish(catalog, dict(
+            library=str(library), graph_label="papers", artifact=str(one_page_claim),
+            artifact_sha256=hashlib.sha256(one_page_claim.read_bytes()).hexdigest(),
+        ))
+        validate_receipt(one_page_claim_res["receipt"])
+        assert one_page_claim_res["status"] == "complete" and one_page_claim_res["published"] is True
+
+        # Single-page readable input with confirmed reading_status="complete" and 0 claims/concepts is complete.
+        one_page_read = _make_paper_artifact(
+            data, tmp_path=tmp_path, derived=derived, library=library, stem="one_page_read_ok",
+            pages=["Cover sheet only."],
+            sections=[{
+                "position": 0, "heading": "Cover", "section_type": "body", "page_start": 1, "page_end": 1,
+                "text": "Cover sheet only.", "word_count": 3, "claims": [], "concepts": [],
+            }],
+            coverage_extra={"reading_status": "complete"},
+        )
+        one_page_read_res = publish(catalog, dict(
+            library=str(library), graph_label="papers", artifact=str(one_page_read),
+            artifact_sha256=hashlib.sha256(one_page_read.read_bytes()).hexdigest(),
+        ))
+        validate_receipt(one_page_read_res["receipt"])
+        assert one_page_read_res["status"] == "complete" and one_page_read_res["published"] is True
+
+        # Case 1 (known-empty): verified empty/blank conversion (0 readable words) -> complete with empty_input=True.
+        known_empty = _make_paper_artifact(
+            data, tmp_path=tmp_path, derived=derived, library=library, stem="known_empty",
+            pages=[""],
+            sections=[{
+                "position": 0, "heading": "Blank", "section_type": "body", "page_start": 1, "page_end": 1,
+                "text": "", "word_count": 0, "claims": [], "concepts": [],
+            }],
+            coverage_extra={"reading_status": "empty"},
+        )
+        known_empty_res = publish(catalog, dict(
+            library=str(library), graph_label="papers", artifact=str(known_empty),
+            artifact_sha256=hashlib.sha256(known_empty.read_bytes()).hexdigest(),
+        ))
+        validate_receipt(known_empty_res["receipt"])
+        assert known_empty_res["status"] == "complete" and known_empty_res["published"] is True
+        assert known_empty_res["content_coverage"]["basis"] == "known_empty"
+        assert known_empty_res["content_coverage"]["empty_input"] is True
+        assert known_empty_res["content_coverage"]["readable_words"] == 0
+
+        # Case 2 (coverage unknown): 1-page readable text with 0 claims/concepts & no confirmed reading completion -> partial.
+        cov_unknown = _make_paper_artifact(
+            data, tmp_path=tmp_path, derived=derived, library=library, stem="coverage_unknown",
+            pages=["Single page text with no reading status."],
+            sections=[{
+                "position": 0, "heading": "Body", "section_type": "body", "page_start": 1, "page_end": 1,
+                "text": "Single page text with no reading status.", "word_count": 7, "claims": [], "concepts": [],
+            }],
+        )
+        cov_unknown_res = publish(catalog, dict(
+            library=str(library), graph_label="papers", artifact=str(cov_unknown),
+            artifact_sha256=hashlib.sha256(cov_unknown.read_bytes()).hexdigest(),
+        ))
+        validate_receipt(cov_unknown_res["receipt"])
+        assert cov_unknown_res["status"] == "partial" and cov_unknown_res["published"] is True
+        assert cov_unknown_res["content_coverage"]["basis"] == "coverage_unknown"
+        assert any("COVERAGE_UNKNOWN" in r for r in cov_unknown_res["status_reasons"])
+
+        # Case 3 (readable input with missing extraction): multi-page readable text with 0 claims/concepts -> partial.
+        missing_ext = _make_paper_artifact(
+            data, tmp_path=tmp_path, derived=derived, library=library, stem="missing_extraction",
+            pages=["Page one text", "Page two text"],
+            sections=[{
+                "position": 0, "heading": "Body", "section_type": "body", "page_start": 1, "page_end": 2,
+                "text": "Page one text\n\nPage two text", "word_count": 6, "claims": [], "concepts": [],
+            }],
+        )
+        missing_ext_res = publish(catalog, dict(
+            library=str(library), graph_label="papers", artifact=str(missing_ext),
+            artifact_sha256=hashlib.sha256(missing_ext.read_bytes()).hexdigest(),
+        ))
+        validate_receipt(missing_ext_res["receipt"])
+        assert missing_ext_res["status"] == "partial" and missing_ext_res["published"] is True
+        assert missing_ext_res["content_coverage"]["basis"] == "missing_extraction"
+        assert missing_ext_res["content_coverage"]["readable_words"] == 6
+        assert any("MISSING_PAPER_EXTRACTION" in r for r in missing_ext_res["status_reasons"])
     finally:
         catalog.close()

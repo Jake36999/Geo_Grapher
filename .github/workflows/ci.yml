@@ -42,6 +42,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force test-evidence | Out-Null
           python -m pip freeze --all | Out-File -Encoding utf8 "test-evidence/pip-freeze-py$env:PYTHON_VERSION.txt"
+          # Hosted CI excludes 2 @pytest.mark.integration tests that depend on local developer-machine fixtures
+          # and self-skip via @pytest.mark.skipif when absent:
+          #   1. tests/test_affinity_layout.py::test_affinity_layout_latency_toolset (F:/uv-data/Geo_Grapher/output/toolset.sqlite)
+          #   2. tests/test_stage1_real_repository.py::test_pinned_toolset_stage1 (D:/Aletheia_project/DEV_TOOLS/ToolSet @ f8bc1ec4)
+          # No separate hosted workflow runs them; they are exercised only in local integration runs.
           python -m pytest -m "not integration" --junitxml "test-evidence/junit-py$env:PYTHON_VERSION.xml"
       - name: Keep test evidence
         if: always()

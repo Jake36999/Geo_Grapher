@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from fnmatch import fnmatchcase
 
-from .receipts import build_paper_receipt, validate_receipt
+from .receipts import build_paper_receipt, classify_paper_coverage, validate_receipt
 from .source import EXCLUDED, credential_path, generated_path
 
 
@@ -92,7 +92,9 @@ def publish(catalog, request):
             if doc_row is None:
                 raise ValueError('PAPER_SCOPE: published document row missing after import')
             doc_num, row_pages = doc_row[0], doc_row[1]
-            sections_count = conn.execute('SELECT COUNT(*) FROM sections WHERE doc_id=?', (doc_num,)).fetchone()[0]
+            section_rows = conn.execute('SELECT text FROM sections WHERE doc_id=?', (doc_num,)).fetchall()
+            sections_count = len(section_rows)
+            readable_words = sum(len((row[0] or '').split()) for row in section_rows)
             claims_count = conn.execute(
                 'SELECT COUNT(*) FROM claims c JOIN sections s ON s.id=c.section_id WHERE s.doc_id=?',
                 (doc_num,),
@@ -117,12 +119,14 @@ def publish(catalog, request):
     document_id = f'doc:{doc_num}'
     cite_as = f"{graph['label']}/{document_id}"
     page_count = row_pages if row_pages is not None else data.get('page_count')
-    status_reasons = []
-    if page_count is not None and page_count >= 2 and claims_count == 0 and concepts_count == 0:
-        status = 'partial'
-        status_reasons.append('EMPTY_PAPER_CONTENT: multi-page paper published with 0 claims and 0 concepts')
-    else:
-        status = 'complete'
+    reading_status = (data.get('coverage') or {}).get('reading_status')
+    status, content_coverage, status_reasons = classify_paper_coverage(
+        page_count=page_count,
+        readable_words=readable_words,
+        claims_count=claims_count,
+        concepts_count=concepts_count,
+        reading_status=reading_status,
+    )
     source_identity = dict(
         file_path=data['file_path'],
         original_path=str(original),
@@ -149,6 +153,7 @@ def publish(catalog, request):
         cite_as=cite_as,
         source_identity=source_identity,
         counts=counts,
+        content_coverage=content_coverage,
         paper_database=str(database),
         previous_paper_database=prior,
         status_reasons=status_reasons,
@@ -157,6 +162,6 @@ def publish(catalog, request):
     ))
     return dict(geographer_version='0.2.0', published=True, status=status, graph_id=graph['graph_id'],
         document_id=document_id, cite_as=cite_as, source_identity=source_identity, counts=counts,
-        status_reasons=status_reasons, receipt=receipt,
+        content_coverage=content_coverage, status_reasons=status_reasons, receipt=receipt,
         paper_database=str(database), previous_paper_database=prior, documents=documents,
         coverage=data['coverage'], source_stores_retained=True)

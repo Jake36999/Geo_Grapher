@@ -147,6 +147,70 @@ def build_graph_receipt(
     }
 
 
+def classify_paper_coverage(
+    *,
+    page_count: int | None,
+    readable_words: int,
+    claims_count: int,
+    concepts_count: int,
+    reading_status: str | None = None,
+) -> tuple[str, dict[str, Any], list[str]]:
+    """Classify published paper content coverage into honest status, coverage object, and reasons."""
+    valid_reading = {"complete", "partial", "empty", "not_run", "unknown"}
+    norm_reading = (
+        None
+        if reading_status is None
+        else (reading_status if reading_status in valid_reading else "unknown")
+    )
+    page_count_known = isinstance(page_count, int) and page_count >= 1
+    words = max(0, int(readable_words))
+
+    def cov(basis: str, *, empty_input: bool = False) -> dict[str, Any]:
+        return {
+            "basis": basis,
+            "page_count_known": page_count_known,
+            "readable_words": words,
+            "empty_input": empty_input,
+            "reading_status": norm_reading,
+        }
+
+    if not page_count_known:
+        return (
+            "partial",
+            cov("coverage_unknown"),
+            ["COVERAGE_UNKNOWN: page count is unknown; cannot confirm full paper content coverage"],
+        )
+    if norm_reading == "unknown":
+        return (
+            "partial",
+            cov("coverage_unknown"),
+            ["COVERAGE_UNKNOWN: producer reported unknown reading/extraction coverage"],
+        )
+    if norm_reading in ("partial", "not_run") and words > 0:
+        return (
+            "partial",
+            cov("missing_extraction"),
+            [f"MISSING_PAPER_EXTRACTION: readable paper ({words} words) published with reading_status={norm_reading!r}"],
+        )
+    if words == 0 and claims_count == 0 and concepts_count == 0:
+        return ("complete", cov("known_empty", empty_input=True), [])
+    if claims_count > 0 or concepts_count > 0:
+        return ("complete", cov("extracted_content"), [])
+    if page_count >= 2:
+        return (
+            "partial",
+            cov("missing_extraction"),
+            [f"MISSING_PAPER_EXTRACTION: readable {page_count}-page paper ({words} words) published with 0 claims and 0 concepts"],
+        )
+    if page_count == 1 and norm_reading == "complete":
+        return ("complete", cov("extracted_content"), [])
+    return (
+        "partial",
+        cov("coverage_unknown"),
+        [f"COVERAGE_UNKNOWN: readable 1-page input ({words} words) published with 0 claims, 0 concepts, and no confirmed reading completion"],
+    )
+
+
 def build_paper_receipt(
     *,
     status: str,
@@ -157,6 +221,7 @@ def build_paper_receipt(
     cite_as: str | None,
     source_identity: dict[str, Any],
     counts: dict[str, Any],
+    content_coverage: dict[str, Any],
     paper_database: str | None,
     previous_paper_database: str | None,
     status_reasons: list[str] | None = None,
@@ -175,6 +240,7 @@ def build_paper_receipt(
         "cite_as": cite_as,
         "source_identity": source_identity,
         "counts": counts,
+        "content_coverage": content_coverage,
         "paper_database": paper_database,
         "previous_paper_database": previous_paper_database,
         "status_reasons": list(status_reasons or []),
@@ -254,6 +320,13 @@ def build_refusal_receipt(
                 "mentions_concepts": 0,
                 "page_count": None,
             },
+            content_coverage={
+                "basis": "refused",
+                "page_count_known": False,
+                "readable_words": 0,
+                "empty_input": False,
+                "reading_status": None,
+            },
             paper_database=None,
             previous_paper_database=previous_paper_database,
             status_reasons=[f"{refusal_code}: {reason}"],
@@ -332,6 +405,13 @@ def build_not_applicable_receipt(
                 "defines_concepts": 0,
                 "mentions_concepts": 0,
                 "page_count": None,
+            },
+            content_coverage={
+                "basis": "not_applicable",
+                "page_count_known": False,
+                "readable_words": 0,
+                "empty_input": False,
+                "reading_status": None,
             },
             paper_database=None,
             previous_paper_database=previous_paper_database,
