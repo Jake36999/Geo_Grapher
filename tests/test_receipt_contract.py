@@ -407,6 +407,21 @@ def test_paper_import_receipt_distinguishes_known_empty_unknown_coverage_and_mis
         assert known_empty_res["content_coverage"]["empty_input"] is True
         assert known_empty_res["content_coverage"]["readable_words"] == 0
 
+        unsupported_empty = copy.deepcopy(known_empty_res["receipt"])
+        unsupported_empty["content_coverage"]["reading_status"] = "not_run"
+        with pytest.raises(jsonschema.ValidationError):
+            validate_receipt(unsupported_empty)
+
+        for reading, basis in (("not_run", "missing_extraction"), ("partial", "missing_extraction"), (None, "coverage_unknown")):
+            scan = _make_paper_artifact(
+                data, tmp_path=tmp_path, derived=derived, library=library, stem=f"scan_{reading}",
+                pages=[""] * 12, sections=[dict(json.loads(known_empty.read_text())["sections"][0], page_end=12, text="\n\n" * 11)], coverage_extra={"reading_status": reading},
+            )
+            result = publish(catalog, dict(library=str(library), graph_label="papers", artifact=str(scan),
+                                           artifact_sha256=hashlib.sha256(scan.read_bytes()).hexdigest()))
+            assert result["published"] and result["status"] == "partial"
+            assert result["content_coverage"]["basis"] == basis
+
         # Case 2 (coverage unknown): 1-page readable text with 0 claims/concepts & no confirmed reading completion -> partial.
         cov_unknown = _make_paper_artifact(
             data, tmp_path=tmp_path, derived=derived, library=library, stem="coverage_unknown",

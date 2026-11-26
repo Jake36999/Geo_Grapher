@@ -186,13 +186,15 @@ def classify_paper_coverage(
             cov("coverage_unknown"),
             ["COVERAGE_UNKNOWN: producer reported unknown reading/extraction coverage"],
         )
-    if norm_reading in ("partial", "not_run") and words > 0:
+    if norm_reading in ("partial", "not_run"):
         return (
             "partial",
             cov("missing_extraction"),
             [f"MISSING_PAPER_EXTRACTION: readable paper ({words} words) published with reading_status={norm_reading!r}"],
         )
     if words == 0 and claims_count == 0 and concepts_count == 0:
+        if norm_reading != "empty":
+            return ("partial", cov("coverage_unknown"), ["COVERAGE_UNKNOWN: no explicit empty reading"])
         return ("complete", cov("known_empty", empty_input=True), [])
     if claims_count > 0 or concepts_count > 0:
         return ("complete", cov("extracted_content"), [])

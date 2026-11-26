@@ -163,6 +163,7 @@
               "properties": {
                 "content_coverage": {
                   "properties": {
+                    "reading_status": { "const": "empty" },
                     "empty_input": { "const": true },
                     "readable_words": { "const": 0 }
                   }
