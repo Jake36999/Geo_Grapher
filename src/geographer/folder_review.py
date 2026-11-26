@@ -7,6 +7,12 @@ import shutil
 
 from .model import canonical, digest
 from .pipeline import ingest
+from .receipts import (
+    build_graph_receipt,
+    build_not_applicable_receipt,
+    compute_changed_entity_ids,
+    validate_receipt,
+)
 from .source import Repository, valid_path
 from .store import SnapshotStore
 
@@ -123,12 +129,38 @@ def apply_review(catalog, request):
             repositories.append(repo); sources.append(dict(root=str(target), repo_id=member_id, exclude_globs=excludes))
         if shutil.disk_usage(catalog.path.parent).free - estimated < 5 * 1024**3:
             raise ValueError('DISK_RESERVE: estimated ingest would leave less than 5 GiB')
+        prior_snapshot_id = prior_graph['snapshot_id'] if prior_graph else None
         database = Path(prior_graph['code_database']) if prior_graph else catalog.path.parent / 'graphs' / gid / 'code.sqlite'
         database.parent.mkdir(parents=True, exist_ok=True)
         with catalog.import_lock, SnapshotStore(database) as store:
+            prior_parser_version = None
+            if prior_snapshot_id:
+                prior_row = store.connection.execute(
+                    "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id='build:receipt-v1'",
+                    (prior_snapshot_id,),
+                ).fetchone()
+                if prior_row:
+                    prior_parser_version = json.loads(prior_row[0]).get('parser_version')
             report = ingest(store, repositories, stage=3, reuse_complete=True)
+            changed_entity_ids = compute_changed_entity_ids(store, prior_snapshot_id, report['snapshot_id'])
             # Historical snapshots keep their ownership; current scope is the published snapshot.
             owners = [r[0] for r in store.connection.execute("SELECT DISTINCT repo_id FROM snapshots WHERE repo_id<>'@workspace' ORDER BY repo_id")]
+        parser_version = dict(report['parser_version'])
+        if prior_parser_version is not None and prior_parser_version.get('version_id') != parser_version.get('version_id'):
+            parser_version['previous_parser_version'] = prior_parser_version
+        receipt = validate_receipt(build_graph_receipt(
+            status=report['status'],
+            graph_id=gid,
+            label=label,
+            snapshot_id=report['snapshot_id'],
+            parser_version=parser_version,
+            coverage=report['coverage'],
+            changed_entity_ids=changed_entity_ids,
+            counts=report['counts'],
+            written=True,
+            refusal_code=None,
+            reason=None,
+        ))
         role, trust, modality = stratum_for(members[0][1])
         profile = dict(prior_profile)
         profile.update(graph_kind='reviewed_folder_group', owner_repo_ids=owners, retained_sources=retained, disabled=False,
@@ -142,8 +174,11 @@ def apply_review(catalog, request):
                  prior_graph['root_path'] if prior_graph else library, label, str(database), report['snapshot_id'], canonical(profile),
                  datetime.now(timezone.utc).isoformat()))
         result.append(dict(graph_id=gid, label=label, snapshot_id=report['snapshot_id'],
-                           stratum=profile['stratum'], folders=[str(p) for p, _ in members],
-                           coverage='supported code and text; PDFs use the existing paper ingestion workflow'))
+                           status=receipt['status'], parser_version=receipt['parser_version'],
+                           coverage=receipt['coverage'], changed_entity_ids=receipt['changed_entity_ids'],
+                           counts=receipt['counts'], receipt=receipt,
+                           coverage_note='supported code and text; PDFs use the existing paper ingestion workflow',
+                           stratum=profile['stratum'], folders=[str(p) for p, _ in members]))
     # Exclude, never delete: retire empty reviewed groups from research visibility.
     active = {g['graph_id'] for g in result}
     with catalog.lock, catalog.connection:
@@ -152,4 +187,11 @@ def apply_review(catalog, request):
             if profile.get('graph_kind') == 'reviewed_folder_group' and profile.get('library') == library and graph['graph_id'] not in active:
                 profile.update(disabled=True, exclusion_reason='no accepted non-excluded folders')
                 catalog.connection.execute('UPDATE graphs SET profile_json=? WHERE graph_id=?', (canonical(profile), graph['graph_id']))
-    return dict(geographer_version='0.2.0', graphs=result)
+    if not result:
+        na_receipt = validate_receipt(build_not_applicable_receipt(
+            'graph_building',
+            'no accepted non-excluded folders',
+        ))
+        return dict(geographer_version='0.2.0', status='not_applicable', graphs=result, receipt=na_receipt)
+    top_status = 'partial' if any(g['status'] == 'partial' for g in result) else 'complete'
+    return dict(geographer_version='0.2.0', status=top_status, graphs=result)

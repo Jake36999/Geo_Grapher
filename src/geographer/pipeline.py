@@ -1,11 +1,13 @@
 """Stage-gated, immutable ingestion orchestration."""
 from __future__ import annotations
 
+import json
 import sys
 import time
 
 from .extract import PythonExtractor
 from .model import EXTRACTOR_VERSION, digest
+from .receipts import build_coverage, flatten_parse_failures, parser_version_info
 from .source import Repository
 from .store import SnapshotStore
 
@@ -31,13 +33,50 @@ def ingest(store: SnapshotStore, repositories: list[Repository], *, snapshot_id:
     if previous_snapshot_id:
         from .incremental import previous_normal_forms
         normal_forms,incremental=previous_normal_forms(store,previous_snapshot_id,repositories)
+    files_total = sum(len(r.files) for r in repositories)
+    parser_ver = parser_version_info()
     if reuse_complete:
         existing_sid, manifest_digest = store.snapshot_identity(repositories, config, snapshot_id)
         found = store.connection.execute("SELECT 1 FROM snapshot_sets WHERE snapshot_id=? AND manifest_digest=? AND status='complete'",
                                          (existing_sid, manifest_digest)).fetchone()
         if found:
-            return dict(snapshot_id=existing_sid, status='reused', stage=stage,
-                        repositories=[dict(repo_id=r.repo_id, digest=r.content_digest) for r in repositories])
+            counts = {table: store.connection.execute(f"SELECT count(*) FROM {table} WHERE snapshot_id=?", (existing_sid,)).fetchone()[0]
+                      for table in ("entities", "relationships", "evidence", "documentary_incidences")}
+            parse_failures = {
+                r["repo_id"]: json.loads(r["parse_failures_json"])
+                for r in store.connection.execute(
+                    "SELECT repo_id, parse_failures_json FROM snapshots WHERE snapshot_id=? AND repo_id<>'@workspace'",
+                    (existing_sid,),
+                )
+            }
+            unparsed = flatten_parse_failures(parse_failures)
+            coverage = build_coverage(files_total, unparsed)
+            reused_status = "partial" if unparsed else "complete"
+            receipt_row = store.connection.execute(
+                "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id='build:receipt-v1'",
+                (existing_sid,),
+            ).fetchone()
+            if receipt_row:
+                stored_receipt = json.loads(receipt_row[0])
+                parser_ver = stored_receipt.get("parser_version", parser_ver)
+                coverage = stored_receipt.get("coverage", coverage)
+                reused_status = stored_receipt.get("status", reused_status)
+            return dict(
+                snapshot_id=existing_sid,
+                status=reused_status,
+                reused=True,
+                stage=stage,
+                parser_version=parser_ver,
+                coverage=coverage,
+                counts={
+                    **counts,
+                    "files_total": coverage["files_total"],
+                    "files_parsed": coverage["files_parsed"],
+                    "files_unparsed": coverage["files_unparsed"],
+                },
+                parse_failures=parse_failures,
+                repositories=[dict(repo_id=r.repo_id, digest=r.content_digest) for r in repositories],
+            )
     sid = store.begin(repositories, config, snapshot_id)
     extractor = PythonExtractor(repositories,normal_forms=normal_forms)
     graph = extractor.extract()
@@ -57,6 +96,14 @@ def ingest(store: SnapshotStore, repositories: list[Repository], *, snapshot_id:
     if incremental:
         incremental['reused_normal_forms']=extractor.normal_reuse
         graph.analyses['incremental:'+digest(previous_snapshot_id)]=dict(algorithm_version='conservative-rebuild-v1',scope={'previous_snapshot_id':previous_snapshot_id},result=incremental)
+    unparsed = flatten_parse_failures(extractor.failures)
+    coverage = build_coverage(files_total, unparsed)
+    build_status = ("partial" if unparsed else "complete") if publish else "building"
+    graph.analyses["build:receipt-v1"] = dict(
+        algorithm_version="build-receipt-v1",
+        scope={"snapshot_id": sid},
+        result={"status": build_status, "parser_version": parser_ver, "coverage": coverage},
+    )
     store.write_graph(sid, graph, extractor.failures)
     if stage >= 2:
         from .analysis import materialize_view
@@ -70,9 +117,15 @@ def ingest(store: SnapshotStore, repositories: list[Repository], *, snapshot_id:
         store.publish(sid)
     counts = {table: store.connection.execute(f"SELECT count(*) FROM {table} WHERE snapshot_id=?", (sid,)).fetchone()[0]
               for table in ("entities", "relationships", "evidence", "documentary_incidences")}
+    counts.update(
+        files_total=coverage["files_total"],
+        files_parsed=coverage["files_parsed"],
+        files_unparsed=coverage["files_unparsed"],
+    )
     statuses = dict(store.connection.execute("SELECT resolution_status,count(*) FROM relationships WHERE snapshot_id=? GROUP BY resolution_status", (sid,)))
-    return {"snapshot_id": sid, "stage": stage, "status": "complete" if publish else "building",
+    return {"snapshot_id": sid, "stage": stage, "status": build_status,
             **({'semantic':semantic_report} if semantic_report is not None else {}),
+            "parser_version": parser_ver, "coverage": coverage,
             "counts": counts, "relationship_statuses": statuses, "parse_failures": extractor.failures,
             "elapsed_seconds": round(time.perf_counter() - started, 4), "incremental": incremental,
             "repositories": [{"repo_id": r.repo_id, "revision": r.revision, "digest": r.content_digest} for r in repositories]}

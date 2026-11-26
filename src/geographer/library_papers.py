@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 from fnmatch import fnmatchcase
 
+from .receipts import build_paper_receipt, validate_receipt
 from .source import EXCLUDED, credential_path, generated_path
 
 
@@ -87,6 +88,23 @@ def publish(catalog, request):
                 load_nodes_file(artifact, conn)
             conn.commit()
             documents = conn.execute('SELECT COUNT(*) FROM documents').fetchone()[0]
+            doc_row = conn.execute('SELECT id, page_count FROM documents WHERE file_path=?', (data['file_path'],)).fetchone()
+            if doc_row is None:
+                raise ValueError('PAPER_SCOPE: published document row missing after import')
+            doc_num, row_pages = doc_row[0], doc_row[1]
+            sections_count = conn.execute('SELECT COUNT(*) FROM sections WHERE doc_id=?', (doc_num,)).fetchone()[0]
+            claims_count = conn.execute(
+                'SELECT COUNT(*) FROM claims c JOIN sections s ON s.id=c.section_id WHERE s.doc_id=?',
+                (doc_num,),
+            ).fetchone()[0]
+            edge_counts = dict(conn.execute(
+                'SELECT edge_type, COUNT(*) FROM doc_concepts WHERE doc_id=? GROUP BY edge_type',
+                (doc_num,),
+            ).fetchall())
+            concepts_count = conn.execute(
+                'SELECT COUNT(DISTINCT concept_id) FROM doc_concepts WHERE doc_id=?',
+                (doc_num,),
+            ).fetchone()[0]
             conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         if _sha(artifact) != expected:
             raise ValueError('PAPER_ARTIFACT_STALE: projection changed during import')
@@ -96,6 +114,49 @@ def publish(catalog, request):
                 (str(database), graph['graph_id'], prior, graph['snapshot_id'], graph['profile_json'])).rowcount
             if changed != 1:
                 raise ValueError('PAPER_SCOPE: graph assignment changed during import')
-    return dict(geographer_version='0.2.0', published=True, graph_id=graph['graph_id'],
+    document_id = f'doc:{doc_num}'
+    cite_as = f"{graph['label']}/{document_id}"
+    page_count = row_pages if row_pages is not None else data.get('page_count')
+    status_reasons = []
+    if page_count is not None and page_count >= 2 and claims_count == 0 and concepts_count == 0:
+        status = 'partial'
+        status_reasons.append('EMPTY_PAPER_CONTENT: multi-page paper published with 0 claims and 0 concepts')
+    else:
+        status = 'complete'
+    source_identity = dict(
+        file_path=data['file_path'],
+        original_path=str(original),
+        source_sha256=data.get('source_sha256') or data['original'].get('sha256'),
+        artifact_sha256=expected,
+        authorship=data['original'].get('authorship'),
+        source_note_id=request.get('source_note_id'),
+    )
+    counts = dict(
+        documents_total=documents,
+        sections=sections_count,
+        claims=claims_count,
+        concepts=concepts_count,
+        defines_concepts=int(edge_counts.get('defines', 0)),
+        mentions_concepts=int(edge_counts.get('mentions', 0)),
+        page_count=page_count,
+    )
+    receipt = validate_receipt(build_paper_receipt(
+        status=status,
+        published=True,
+        graph_id=graph['graph_id'],
+        graph_label=graph['label'],
+        document_id=document_id,
+        cite_as=cite_as,
+        source_identity=source_identity,
+        counts=counts,
+        paper_database=str(database),
+        previous_paper_database=prior,
+        status_reasons=status_reasons,
+        refusal_code=None,
+        reason=None,
+    ))
+    return dict(geographer_version='0.2.0', published=True, status=status, graph_id=graph['graph_id'],
+        document_id=document_id, cite_as=cite_as, source_identity=source_identity, counts=counts,
+        status_reasons=status_reasons, receipt=receipt,
         paper_database=str(database), previous_paper_database=prior, documents=documents,
         coverage=data['coverage'], source_stores_retained=True)
