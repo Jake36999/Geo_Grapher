@@ -78,16 +78,64 @@ CREATE TABLE IF NOT EXISTS merge_receipts(
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS merge_receipts_no_update BEFORE UPDATE ON merge_receipts BEGIN SELECT RAISE(ABORT,'Merge receipts are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS merge_receipts_no_delete BEFORE DELETE ON merge_receipts BEGIN SELECT RAISE(ABORT,'Merge receipts are immutable'); END;
+CREATE TABLE IF NOT EXISTS publication_tickets(
+ ticket_id TEXT PRIMARY KEY,graph_id TEXT NOT NULL,prior_snapshot_id TEXT,candidate_snapshot_id TEXT,
+ status TEXT NOT NULL CHECK(status IN ('pending','committed','aborted')),
+ pid INTEGER,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+ detail_json TEXT NOT NULL CHECK(json_valid(detail_json))
+) STRICT;
+CREATE TABLE IF NOT EXISTS entity_identity_map(
+ graph_id TEXT NOT NULL,from_snapshot_id TEXT NOT NULL,to_snapshot_id TEXT NOT NULL,
+ old_entity_id TEXT NOT NULL,new_entity_id TEXT NOT NULL,match_kind TEXT NOT NULL,content_sha256 TEXT,
+ PRIMARY KEY(graph_id,from_snapshot_id,to_snapshot_id,old_entity_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS pinned_snapshots(
+ graph_id TEXT NOT NULL,snapshot_id TEXT NOT NULL,reason TEXT NOT NULL,pinned_at TEXT NOT NULL,
+ PRIMARY KEY(graph_id,snapshot_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS paper_import_staging(
+ candidate_path TEXT PRIMARY KEY,graph_id TEXT NOT NULL,prior_paper_database TEXT,
+ pid INTEGER,created_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS paper_generations(
+ graph_id TEXT NOT NULL,paper_database TEXT NOT NULL,snapshot_id TEXT,published_at TEXT NOT NULL,
+ PRIMARY KEY(graph_id,paper_database)
+) STRICT;
 '''
 
 
-CATALOG_TABLES=frozenset({'graphs','overlap_decisions','bridges','merge_receipts','bridge_bindings','bridge_proposals','artifact_justifications','artifact_states','revision_ledger'})
+CATALOG_TABLES=frozenset({'graphs','overlap_decisions','bridges','merge_receipts','bridge_bindings','bridge_proposals','artifact_justifications','artifact_states','revision_ledger','publication_tickets','entity_identity_map','pinned_snapshots','paper_import_staging','paper_generations'})
 
 
 class CollisionReview(ValueError):
     def __init__(self,plan):
         self.plan=plan
         super().__init__('Root overlap requires an explicit keep_separate or child_module decision; no graph was imported')
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    if os.name == 'nt':
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 class GraphCatalog:
@@ -580,6 +628,167 @@ class GraphCatalog:
             if not self.connection.execute('SELECT 1 FROM bridges WHERE bridge_id=?',(bridge_id,)).fetchone():raise ValueError('Unknown bridge_id')
             row=self.connection.execute("SELECT state FROM artifact_states WHERE artifact_kind='bridge' AND artifact_id=?",(bridge_id,)).fetchone()
             return row[0] if row else 'accepted'
+
+    @property
+    def locks_dir(self) -> Path:
+        return self.path.parent / 'locks'
+
+    def open_publication_ticket(self, ticket_id: str, graph_id: str, prior_snapshot_id: str | None, *, detail: dict | None = None) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO publication_tickets(ticket_id,graph_id,prior_snapshot_id,candidate_snapshot_id,status,pid,created_at,updated_at,detail_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                (ticket_id, graph_id, prior_snapshot_id, None, 'pending', os.getpid(), now, now, canonical(detail or {})),
+            )
+
+    def complete_publication_ticket(self, ticket_id: str, candidate_snapshot_id: str | None, status: str = 'committed', detail: dict | None = None) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            self.connection.execute(
+                "UPDATE publication_tickets SET candidate_snapshot_id=?, status=?, updated_at=?, detail_json=? WHERE ticket_id=?",
+                (candidate_snapshot_id, status, now, canonical(detail or {}), ticket_id),
+            )
+
+    def reconcile_tickets(self, graph_id: str | None = None) -> list[dict]:
+        """Mark pending publication tickets from exited writer PIDs as aborted; leave active snapshots intact."""
+        now = datetime.now(timezone.utc).isoformat()
+        reconciled = []
+        with self.lock, self.connection:
+            sql = "SELECT ticket_id,graph_id,prior_snapshot_id,candidate_snapshot_id,pid,created_at,detail_json FROM publication_tickets WHERE status='pending'"
+            params = ()
+            if graph_id is not None:
+                sql += " AND graph_id=?"
+                params = (graph_id,)
+            rows = self.connection.execute(sql, params).fetchall()
+            for r in rows:
+                if _pid_alive(r['pid']):
+                    continue
+                detail = json.loads(r['detail_json'] or '{}')
+                detail['interrupted_pid'] = r['pid']
+                detail['reconciled_at'] = now
+                self.connection.execute(
+                    "UPDATE publication_tickets SET status='aborted', updated_at=?, detail_json=? WHERE ticket_id=?",
+                    (now, canonical(detail), r['ticket_id']),
+                )
+                reconciled.append({
+                    'ticket_id': r['ticket_id'],
+                    'graph_id': r['graph_id'],
+                    'prior_snapshot_id': r['prior_snapshot_id'],
+                    'candidate_snapshot_id': r['candidate_snapshot_id'],
+                    'status': 'aborted',
+                    'interrupted_pid': r['pid'],
+                })
+        return reconciled
+
+    def record_entity_identities(self, graph_id: str, from_snapshot_id: str, to_snapshot_id: str, mappings: list[tuple[str, str, str, str]]) -> None:
+        if not mappings or from_snapshot_id == to_snapshot_id:
+            return
+        with self.lock, self.connection:
+            self.connection.executemany(
+                "INSERT OR REPLACE INTO entity_identity_map(graph_id,from_snapshot_id,to_snapshot_id,old_entity_id,new_entity_id,match_kind,content_sha256) VALUES(?,?,?,?,?,?,?)",
+                ((graph_id, from_snapshot_id, to_snapshot_id, old_eid, new_eid, kind, sha) for old_eid, new_eid, kind, sha in mappings),
+            )
+
+    def resolve_entity_identity(self, graph_id: str, entity_id: str, *, from_snapshot_id: str | None = None, to_snapshot_id: str | None = None) -> str | None:
+        """Resolve an entity ID across recorded rename transitions into ``to_snapshot_id``."""
+        target = to_snapshot_id or self.graph(graph_id)['snapshot_id']
+        if not target:
+            return None
+        with self.lock:
+            rows = self.connection.execute(
+                "SELECT from_snapshot_id,to_snapshot_id,old_entity_id,new_entity_id FROM entity_identity_map WHERE graph_id=?",
+                (graph_id,),
+            ).fetchall()
+        cur_eid = entity_id
+        cur_sid = from_snapshot_id
+        for _ in range(len(rows) + 1):
+            if cur_sid == target:
+                return cur_eid
+            hits = [r for r in rows if r['old_entity_id'] == cur_eid and (cur_sid is None or r['from_snapshot_id'] == cur_sid)]
+            if not hits:
+                break
+            chosen = next((r for r in hits if r['to_snapshot_id'] == target), hits[-1])
+            cur_eid = chosen['new_entity_id']
+            cur_sid = chosen['to_snapshot_id']
+            if cur_sid == target:
+                return cur_eid
+        return None
+
+    def pin_snapshot(self, graph_id: str, snapshot_id: str, reason: str = '') -> None:
+        self.graph(graph_id)
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO pinned_snapshots(graph_id,snapshot_id,reason,pinned_at) VALUES(?,?,?,?)",
+                (graph_id, snapshot_id, reason, now),
+            )
+
+    def unpin_snapshot(self, graph_id: str, snapshot_id: str) -> None:
+        with self.lock, self.connection:
+            self.connection.execute("DELETE FROM pinned_snapshots WHERE graph_id=? AND snapshot_id=?", (graph_id, snapshot_id))
+
+    def pinned_snapshot_ids(self, graph_id: str) -> set[str]:
+        with self.lock:
+            return {r[0] for r in self.connection.execute("SELECT snapshot_id FROM pinned_snapshots WHERE graph_id=?", (graph_id,))}
+
+    def protected_snapshot_ids(self, graph_id: str) -> set[str]:
+        row = self.graph(graph_id)
+        protected = self.pinned_snapshot_ids(graph_id)
+        if row.get('snapshot_id'):
+            protected.add(row['snapshot_id'])
+        with self.lock:
+            prev = self.connection.execute(
+                "SELECT prior_snapshot_id FROM publication_tickets WHERE graph_id=? AND status='committed' AND prior_snapshot_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+                (graph_id,),
+            ).fetchone()
+        if prev and prev[0]:
+            protected.add(prev[0])
+        return protected
+
+    def record_paper_staging(self, candidate_path: str | Path, graph_id: str, prior_paper_database: str | None) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO paper_import_staging(candidate_path,graph_id,prior_paper_database,pid,created_at) VALUES(?,?,?,?,?)",
+                (str(Path(candidate_path).resolve()), graph_id, prior_paper_database, os.getpid(), now),
+            )
+
+    def clear_paper_staging(self, candidate_path: str | Path) -> None:
+        with self.lock, self.connection:
+            self.connection.execute("DELETE FROM paper_import_staging WHERE candidate_path=?", (str(Path(candidate_path).resolve()),))
+
+    def record_paper_generation(self, graph_id: str, paper_database: str | Path, snapshot_id: str | None = None) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO paper_generations(graph_id,paper_database,snapshot_id,published_at) VALUES(?,?,?,?)",
+                (graph_id, str(Path(paper_database).resolve()), snapshot_id, now),
+            )
+
+    def reconcile_paper_staging(self, graph_id: str | None = None) -> list[str]:
+        """Remove ONLY dead-PID staging candidate DBs that are neither active nor published generations."""
+        cleaned = []
+        with self.lock, self.connection:
+            active_dbs = {str(Path(r['paper_database']).resolve()) for r in self.graphs() if r.get('paper_database')}
+            published_dbs = {str(Path(r[0]).resolve()) for r in self.connection.execute("SELECT paper_database FROM paper_generations")}
+            sql = "SELECT candidate_path, pid FROM paper_import_staging"
+            params = ()
+            if graph_id is not None:
+                sql += " WHERE graph_id=?"
+                params = (graph_id,)
+            for row in self.connection.execute(sql, params).fetchall():
+                if _pid_alive(row['pid']):
+                    continue
+                cand = Path(row['candidate_path']).resolve()
+                cand_str = str(cand)
+                if cand_str not in active_dbs and cand_str not in published_dbs:
+                    for suffix in ('', '-wal', '-shm'):
+                        target = cand.with_name(cand.name + suffix)
+                        if target.exists():
+                            target.unlink(missing_ok=True)
+                    cleaned.append(cand_str)
+                self.connection.execute("DELETE FROM paper_import_staging WHERE candidate_path=?", (row['candidate_path'],))
+        return cleaned
 
     def bridges(self,graph_ids):
         if not isinstance(graph_ids,list) or not 1<=len(graph_ids)<=19 or len(set(graph_ids))!=len(graph_ids):raise ValueError('Choose 1..19 distinct graph IDs')

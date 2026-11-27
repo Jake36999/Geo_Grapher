@@ -4,7 +4,11 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
+import sqlite3
+import uuid
 
+from .lineage import sweep
+from .locks import bounded_concurrency_slot, catalog_write_lock, group_write_lock
 from .model import canonical, digest
 from .pipeline import ingest
 from .receipts import (
@@ -15,6 +19,136 @@ from .receipts import (
 )
 from .source import Repository, valid_path
 from .store import SnapshotStore
+
+DISK_RESERVE_BYTES = 5 * 1024**3
+
+
+def _db_peak_footprint(db_path: Path) -> int:
+    total = 0
+    for suffix in ('', '-wal', '-shm'):
+        target = db_path.with_name(db_path.name + suffix)
+        if target.is_file():
+            total += target.stat().st_size
+    return total
+
+
+def _entity_local_key(kind: str, rel_path: str, qualified_name: str, start_line: int) -> tuple | None:
+    if kind in ('module', 'file'):
+        return (kind, start_line)
+    for sep in ('.', '/'):
+        marker = rel_path + sep
+        idx = qualified_name.find(marker)
+        if idx >= 0:
+            local = qualified_name[idx + len(marker):]
+            return (kind, local, start_line)
+    local = qualified_name.rsplit('/', 1)[-1]
+    return (kind, local, start_line)
+
+
+def _rename_entity_mappings(store: SnapshotStore, prior_sid: str | None, new_sid: str, renamed_files: list[dict]) -> list[tuple[str, str, str, str]]:
+    if not prior_sid or not renamed_files or prior_sid == new_sid:
+        return []
+    mappings = []
+    for entry in renamed_files:
+        old_rows = store.connection.execute(
+            "SELECT entity_id,kind,qualified_name,start_line FROM entities WHERE snapshot_id=? AND repo_id=? AND rel_path=?",
+            (prior_sid, entry['from_repo_id'], entry['from_path']),
+        ).fetchall()
+        new_rows = store.connection.execute(
+            "SELECT entity_id,kind,qualified_name,start_line FROM entities WHERE snapshot_id=? AND repo_id=? AND rel_path=?",
+            (new_sid, entry['to_repo_id'], entry['to_path']),
+        ).fetchall()
+        old_by_key = defaultdict(list)
+        for r in old_rows:
+            old_by_key[_entity_local_key(r['kind'], entry['from_path'], r['qualified_name'], r['start_line'])].append(r['entity_id'])
+        new_by_key = defaultdict(list)
+        for r in new_rows:
+            new_by_key[_entity_local_key(r['kind'], entry['to_path'], r['qualified_name'], r['start_line'])].append(r['entity_id'])
+        for k, oids in sorted(old_by_key.items(), key=lambda kv: str(kv[0])):
+            nids = new_by_key.get(k, [])
+            if len(oids) == 1 and len(nids) == 1:
+                mappings.append((oids[0], nids[0], entry.get('match_kind', 'unique_content_hash'), entry['sha256']))
+    return mappings
+
+
+def _dependants_for(catalog, graph_id: str) -> list[dict]:
+    with catalog.lock:
+        states = {r[0]: r[1] for r in catalog.connection.execute("SELECT artifact_id,state FROM artifact_states")}
+        bridge_rows = catalog.connection.execute(
+            "SELECT bridge_id,source_graph,source_ref,target_graph,target_ref,kind FROM bridges WHERE source_graph=? OR target_graph=? ORDER BY bridge_id",
+            (graph_id, graph_id),
+        ).fetchall()
+        ext_rows = catalog.connection.execute(
+            "SELECT DISTINCT artifact_id,ref,contract FROM artifact_justifications WHERE graph_id=? AND premise_kind='ground' ORDER BY artifact_id,ref",
+            (graph_id,),
+        ).fetchall()
+    out = {}
+    for r in bridge_rows:
+        aid = r['bridge_id']
+        out[aid] = {
+            'artifact_id': aid,
+            'kind': 'bridge',
+            'bridge_kind': r['kind'],
+            'state': states.get(aid, 'accepted'),
+            'source_graph': r['source_graph'],
+            'target_graph': r['target_graph'],
+        }
+    for r in ext_rows:
+        aid = r['artifact_id']
+        if aid not in out:
+            out[aid] = {
+                'artifact_id': aid,
+                'kind': 'justified_artifact',
+                'ref': r['ref'],
+                'contract': r['contract'],
+                'state': states.get(aid, 'accepted'),
+            }
+    return [out[k] for k in sorted(out)]
+
+
+def prune_snapshots(catalog, graph_id: str, *, keep_last: int | None = None, allow_prune: bool = False) -> dict:
+    """Explicit opt-in snapshot pruning (disabled by default until retention policy is approved)."""
+    if not allow_prune or keep_last is None:
+        return {'pruned': [], 'retained': [], 'disabled': True, 'reason': 'retention_policy_disabled_by_default'}
+    if type(keep_last) is not int or keep_last < 1:
+        raise ValueError('PRUNE_POLICY: keep_last must be a positive integer')
+    row = catalog.graph(graph_id)
+    db_path = Path(row['code_database'])
+    protected = catalog.protected_snapshot_ids(graph_id)
+    pruned = []
+    retained = []
+    with group_write_lock(catalog.locks_dir, graph_id, blocking=False), SnapshotStore(db_path) as store:
+        rows = store.connection.execute(
+            "SELECT snapshot_id, status FROM snapshot_sets ORDER BY created_at DESC, snapshot_id DESC"
+        ).fetchall()
+        keep_ids = set(protected)
+        for r in rows[:keep_last]:
+            keep_ids.add(r['snapshot_id'])
+        # Drop runtime immutability triggers ONLY inside an explicit, caller-authorized prune of unpinned stale snapshots.
+        for r in rows:
+            sid = r['snapshot_id']
+            if sid in keep_ids:
+                retained.append(sid)
+                continue
+            pruned.append(sid)
+        if pruned:
+            with store.connection:
+                for trig in store.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'immutable_%'"
+                ).fetchall():
+                    store.connection.execute(f"DROP TRIGGER IF EXISTS {trig[0]}")
+                for sid in pruned:
+                    for table in (
+                        'quotient_witness_map', 'level_scc_condensations', 'quotient_projections',
+                        'partition_members', 'view_representatives', 'analysis_views', 'analysis_results',
+                        'layouts', 'documentary_incidences', 'entity_fingerprints', 'evidence',
+                        'relationships', 'entities', 'snapshots', 'snapshot_sets',
+                    ):
+                        store.connection.execute(f"DELETE FROM {table} WHERE snapshot_id=?", (sid,))
+            # Re-install immutability triggers via SnapshotStore init on next open
+    with SnapshotStore(db_path):
+        pass
+    return {'pruned': pruned, 'retained': retained, 'protected': sorted(protected), 'disabled': False}
 
 STRATA = {
     'own-current': ('current', 'gold', 'code'), 'own-legacy': ('legacy', 'bronze', 'code'),
@@ -62,11 +196,17 @@ def _reviewed(decision):
 def apply_review(catalog, request):
     library = str(Path(request['library']).resolve()); groups = defaultdict(list)
     decisions = request['decisions']; roots = []
+    target_groups = request.get('target_groups')
+    if target_groups is not None:
+        if (not isinstance(target_groups, list) or not target_groups
+                or not all(isinstance(t, str) and t.strip() for t in target_groups)):
+            raise ValueError('TARGET_GROUP_INVALID: target_groups must be a non-empty list of graph labels or IDs')
     # Folders the Librarian still withholds (undecided, or held for a person's review). They are
     # never read into any graph until decided (2026-11-17: accepting a parent walked into them).
     if not isinstance(request.get('withheld', []), list) or not all(isinstance(p, str) for p in request.get('withheld', [])):
         raise ValueError('FOLDER_WITHHELD: withheld folders are a list of paths')
     withheld = [Path(p).resolve() for p in request.get('withheld', [])]
+    new_root_assignment = {}
     for card in decisions:
         decision = card['decision']; relative = card['path']
         if (card.get('status') != 'accepted' or not _reviewed(decision)
@@ -77,11 +217,16 @@ def apply_review(catalog, request):
             raise ValueError('FOLDER_SCOPE: source folder escaped its reviewed root')
         purpose = decision['purpose']
         if purpose not in STRATA and purpose != 'exclude':raise ValueError('FOLDER_PURPOSE')
-        roots.append((target.resolve(), card))
-        if purpose != 'exclude':groups[decision['graph']].append((target.resolve(), card))
+        resolved_target = target.resolve()
+        roots.append((resolved_target, card))
+        new_root_assignment[resolved_target] = None if purpose == 'exclude' else decision['graph']
+        if purpose != 'exclude':groups[decision['graph']].append((resolved_target, card))
     # Validate the entire assignment before creating a graph or reading source bodies.
     existing_by_label = defaultdict(list)
-    for graph in catalog.graphs(): existing_by_label[graph['label'].casefold()].append(graph)
+    existing_by_id = {}
+    for graph in catalog.graphs():
+        existing_by_label[graph['label'].casefold()].append(graph)
+        existing_by_id[graph['graph_id']] = graph
     for label, members in groups.items():
         if len({authorship_for(c) for _, c in members}) != 1:
             raise ValueError('GROUP_STRATUM_CONFLICT: different authorship cannot share a graph')
@@ -96,8 +241,82 @@ def apply_review(catalog, request):
             original = prior.get('stratum', dict(role='current', trust_tier='gold', modality='code'))
             if tuple(original.get(k) for k in ('role','trust_tier','modality')) != wanted:
                 raise ValueError('GROUP_STRATUM_CONFLICT: the existing graph has another stratum; choose a separate graph')
+
+    # Detect folder moves and exclusions affecting previously built groups for this library.
+    membership_transitions = []
+    affected_by_transition_gids = set()
+    for graph in catalog.graphs():
+        prof = json.loads(graph['profile_json'])
+        if prof.get('graph_kind') != 'reviewed_folder_group' or prof.get('library') != library:
+            continue
+        for src in prof.get('source_roots_reviewed', []):
+            old_path = Path(src['root']).resolve()
+            if old_path in new_root_assignment:
+                new_label = new_root_assignment[old_path]
+                if new_label is None or new_label.casefold() != graph['label'].casefold():
+                    membership_transitions.append({
+                        'path': str(old_path),
+                        'from_graph_id': graph['graph_id'],
+                        'from_label': graph['label'],
+                        'to_graph': new_label,
+                    })
+                    affected_by_transition_gids.add(graph['graph_id'])
+
+    if target_groups is not None:
+        wanted_lower = {t.strip().casefold() for t in target_groups}
+        wanted_ids = {t.strip() for t in target_groups} | affected_by_transition_gids
+        for label_cf in list(wanted_lower):
+            for g in existing_by_label.get(label_cf, ()):
+                wanted_ids.add(g['graph_id'])
+        # If a transition affected a prior group whose label isn't in `groups` (partial delta moved/excluded one
+        # of its folders while other unmoved folders remain in that prior group), reconstruct remaining folders so
+        # stale membership is removed instead of left in the prior group's active snapshot.
+        for gid in sorted(affected_by_transition_gids):
+            old_g = existing_by_id[gid]
+            old_label = old_g['label']
+            if old_label in groups:
+                continue
+            old_prof = json.loads(old_g['profile_json'])
+            stratum = old_prof.get('stratum') or {}
+            synth_purpose = next(
+                (p for p, (r, t, m) in STRATA.items()
+                 if (r, t, m) == (stratum.get('role'), stratum.get('trust_tier'), stratum.get('modality'))),
+                'third-party',
+            )
+            synth_decision = dict(
+                purpose=synth_purpose,
+                graph=old_label,
+                authorship=stratum.get('authorship'),
+                accepted_by='person',
+            )
+            remaining_members = []
+            for src in old_prof.get('source_roots_reviewed', []):
+                src_path = Path(src['root']).resolve()
+                reassigned = src_path in new_root_assignment and (
+                    new_root_assignment[src_path] is None
+                    or new_root_assignment[src_path].casefold() != old_label.casefold()
+                )
+                if not reassigned and src_path.exists():
+                    remaining_members.append((src_path, dict(source_root=str(src_path), path='.', status='accepted', decision=synth_decision)))
+            if remaining_members:
+                groups[old_label] = remaining_members
+        target_labels = [
+            label for label in sorted(groups)
+            if label.casefold() in wanted_lower
+            or any(g['graph_id'] in wanted_ids for g in existing_by_label[label.casefold()])
+        ]
+        # Also include prior reviewed groups for this library that lost folders (move/exclude) and now have 0 active members.
+        empty_affected_graphs = [
+            existing_by_id[gid] for gid in sorted(affected_by_transition_gids)
+            if existing_by_id[gid]['label'] not in groups
+        ]
+    else:
+        target_labels = sorted(groups)
+        empty_affected_graphs = []
+
     result = []
-    for label, members in sorted(groups.items()):
+    for label in target_labels:
+        members = list(groups[label])
         prior_graph = next(iter(existing_by_label[label.casefold()]), None)
         prior_profile = json.loads(prior_graph['profile_json']) if prior_graph else {}
         gid = prior_graph['graph_id'] if prior_graph else 'g_' + digest('reviewed-folder-group-v1', library, label)[:24]
@@ -108,9 +327,22 @@ def apply_review(catalog, request):
                 include_globs=prior_profile.get('include_globs', ['*']))]
         for old in retained:
             target = Path(old['root']).resolve()
+            # Drop previously retained folders that were moved to another group or explicitly excluded.
+            reassigned = target in new_root_assignment and (
+                new_root_assignment[target] is None or new_root_assignment[target].casefold() != label.casefold()
+            )
+            if reassigned:
+                continue
             if not any(path == target for path, _ in members):
                 members.append((target, dict(decision=members[0][1]['decision'])))
-        repositories = []; sources = []; estimated = 100 * 1024 * 1024
+        retained_updated = [
+            old for old in retained
+            if not (Path(old['root']).resolve() in new_root_assignment and (
+                new_root_assignment[Path(old['root']).resolve()] is None
+                or new_root_assignment[Path(old['root']).resolve()].casefold() != label.casefold()
+            ))
+        ]
+        repositories = []; sources = []; raw_bytes = 0
         for target, card in sorted(members, key=lambda item: str(item[0])):
             children = [child for child, _ in roots if child != target and child.is_relative_to(target)]
             children += [child for child in withheld if child != target and child.is_relative_to(target)]
@@ -125,64 +357,132 @@ def apply_review(catalog, request):
             member_id = original.get('repo_id', gid + ':' + digest(str(target))[:12])
             repo = Repository.from_directory(target, member_id, exclude_globs=tuple(excludes),
                 source_roots=tuple(original.get('source_roots', [''])), include_globs=tuple(original.get('include_globs', ['*'])))
-            estimated += 20 * sum(len(b) for b in repo.files.values())
+            raw_bytes += sum(len(b) for b in repo.files.values())
             repositories.append(repo); sources.append(dict(root=str(target), repo_id=member_id, exclude_globs=excludes))
-        if shutil.disk_usage(catalog.path.parent).free - estimated < 5 * 1024**3:
-            raise ValueError('DISK_RESERVE: estimated ingest would leave less than 5 GiB')
         prior_snapshot_id = prior_graph['snapshot_id'] if prior_graph else None
         database = Path(prior_graph['code_database']) if prior_graph else catalog.path.parent / 'graphs' / gid / 'code.sqlite'
+        peak_estimated = 100 * 1024 * 1024 + _db_peak_footprint(database) + (64 * 1024 * 1024 if database.is_file() else 0) + 20 * raw_bytes
+        if shutil.disk_usage(catalog.path.parent).free - peak_estimated < DISK_RESERVE_BYTES:
+            raise ValueError('DISK_RESERVE: estimated peak write would leave less than 5 GiB')
         database.parent.mkdir(parents=True, exist_ok=True)
-        with catalog.import_lock, SnapshotStore(database) as store:
+
+        max_concurrent = int(request.get('max_concurrent_groups', 4))
+        with bounded_concurrency_slot(catalog.locks_dir, max_concurrent=max_concurrent), group_write_lock(catalog.locks_dir, gid, blocking=False):
+            ticket_id = 't_' + uuid.uuid4().hex
+            with catalog_write_lock(catalog.locks_dir):
+                interrupted_tickets = catalog.reconcile_tickets(gid)
+                catalog.open_publication_ticket(ticket_id, gid, prior_snapshot_id, detail={'label': label, 'library': library})
             prior_parser_version = None
-            if prior_snapshot_id:
-                prior_row = store.connection.execute(
-                    "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id='build:receipt-v1'",
-                    (prior_snapshot_id,),
-                ).fetchone()
-                if prior_row:
-                    prior_parser_version = json.loads(prior_row[0]).get('parser_version')
-            report = ingest(store, repositories, stage=3, reuse_complete=True)
-            changed_entity_ids = compute_changed_entity_ids(store, prior_snapshot_id, report['snapshot_id'])
-            # Historical snapshots keep their ownership; current scope is the published snapshot.
-            owners = [r[0] for r in store.connection.execute("SELECT DISTINCT repo_id FROM snapshots WHERE repo_id<>'@workspace' ORDER BY repo_id")]
-        parser_version = dict(report['parser_version'])
-        if prior_parser_version is not None and prior_parser_version.get('version_id') != parser_version.get('version_id'):
-            parser_version['previous_parser_version'] = prior_parser_version
-        receipt = validate_receipt(build_graph_receipt(
-            status=report['status'],
-            graph_id=gid,
-            label=label,
-            snapshot_id=report['snapshot_id'],
-            parser_version=parser_version,
-            coverage=report['coverage'],
-            changed_entity_ids=changed_entity_ids,
-            counts=report['counts'],
-            written=True,
-            refusal_code=None,
-            reason=None,
+            rename_mappings = []
+            inc_meta = {}
+            try:
+                with SnapshotStore(database) as store:
+                    if prior_snapshot_id:
+                        prior_row = store.connection.execute(
+                            "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id='build:receipt-v1'",
+                            (prior_snapshot_id,),
+                        ).fetchone()
+                        if prior_row:
+                            prior_parser_version = json.loads(prior_row[0]).get('parser_version')
+                    report = ingest(
+                        store,
+                        repositories,
+                        stage=3,
+                        previous_snapshot_id=prior_snapshot_id,
+                        reuse_complete=True,
+                        previous_parser_version=prior_parser_version,
+                        atomic=True,
+                    )
+                    changed_entity_ids = compute_changed_entity_ids(store, prior_snapshot_id, report['snapshot_id'])
+                    if prior_snapshot_id and prior_snapshot_id != report['snapshot_id']:
+                        inc_row = store.connection.execute(
+                            "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id=?",
+                            (report['snapshot_id'], 'incremental:' + digest(prior_snapshot_id)),
+                        ).fetchone()
+                        if inc_row:
+                            inc_meta = json.loads(inc_row[0])
+                        rename_mappings = _rename_entity_mappings(store, prior_snapshot_id, report['snapshot_id'], inc_meta.get('renamed_files', []))
+                    # Historical snapshots keep their ownership; current scope is the published snapshot.
+                    owners = [r[0] for r in store.connection.execute("SELECT DISTINCT repo_id FROM snapshots WHERE repo_id<>'@workspace' ORDER BY repo_id")]
+                parser_version = dict(report['parser_version'])
+                if prior_parser_version is not None and prior_parser_version.get('version_id') != parser_version.get('version_id'):
+                    parser_version['previous_parser_version'] = prior_parser_version
+                receipt = validate_receipt(build_graph_receipt(
+                    status=report['status'],
+                    graph_id=gid,
+                    label=label,
+                    snapshot_id=report['snapshot_id'],
+                    parser_version=parser_version,
+                    coverage=report['coverage'],
+                    changed_entity_ids=changed_entity_ids,
+                    counts=report['counts'],
+                    written=True,
+                    refusal_code=None,
+                    reason=None,
+                ))
+                role, trust, modality = stratum_for(members[0][1])
+                profile = dict(prior_profile)
+                profile.update(graph_kind='reviewed_folder_group', owner_repo_ids=owners, retained_sources=retained_updated, disabled=False,
+                               source_roots_reviewed=sources, library=library, read_only=True,
+                               stratum=dict(role=role, trust_tier=trust, modality=modality,
+                                            authorship=authorship_for(members[0][1])))
+                with catalog_write_lock(catalog.locks_dir), catalog.lock, catalog.connection:
+                    catalog.connection.execute('BEGIN IMMEDIATE')
+                    catalog.connection.execute('INSERT INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?) '
+                        'ON CONFLICT(graph_id) DO UPDATE SET snapshot_id=excluded.snapshot_id,profile_json=excluded.profile_json',
+                        (gid, prior_graph['root_key'] if prior_graph else 'folder-group:' + gid,
+                         prior_graph['root_path'] if prior_graph else library, label, str(database), report['snapshot_id'], canonical(profile),
+                         datetime.now(timezone.utc).isoformat()))
+                    if rename_mappings:
+                        catalog.connection.executemany(
+                            "INSERT OR REPLACE INTO entity_identity_map(graph_id,from_snapshot_id,to_snapshot_id,old_entity_id,new_entity_id,match_kind,content_sha256) VALUES(?,?,?,?,?,?,?)",
+                            ((gid, prior_snapshot_id, report['snapshot_id'], old_eid, new_eid, kind, sha) for old_eid, new_eid, kind, sha in rename_mappings),
+                        )
+                    catalog.connection.execute(
+                        "UPDATE publication_tickets SET candidate_snapshot_id=?, status='committed', updated_at=? WHERE ticket_id=?",
+                        (report['snapshot_id'], datetime.now(timezone.utc).isoformat(), ticket_id),
+                    )
+                    catalog.connection.commit()
+            except BaseException:
+                with catalog_write_lock(catalog.locks_dir):
+                    catalog.complete_publication_ticket(ticket_id, None, status='aborted', detail={'label': label, 'library': library, 'aborted': True})
+                raise
+
+        lineage_report = None
+        if prior_snapshot_id and prior_snapshot_id != report['snapshot_id']:
+            try:
+                lineage_report = sweep(catalog, gid, prior_snapshot_id, report['snapshot_id'])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                lineage_report = {'error': f'LINEAGE_SWEEP_FAILED: {str(exc)[:300]}'}
+        dependants = _dependants_for(catalog, gid)
+        result.append(dict(
+            graph_id=gid, label=label, snapshot_id=report['snapshot_id'],
+            status=receipt['status'], parser_version=receipt['parser_version'],
+            coverage=receipt['coverage'], changed_entity_ids=receipt['changed_entity_ids'],
+            counts=receipt['counts'], receipt=receipt,
+            coverage_note='supported code and text; PDFs use the existing paper ingestion workflow',
+            stratum=profile['stratum'], folders=[str(p) for p, _ in members],
+            renames=[{'old_entity_id': o, 'new_entity_id': n, 'match_kind': k, 'sha256': s} for o, n, k, s in rename_mappings],
+            ambiguous_renames=inc_meta.get('ambiguous_renames', []),
+            tombstones=inc_meta.get('deleted_tombstones', []),
+            parser_version_changed=bool(inc_meta.get('parser_version_changed', False)),
+            dependants=dependants,
+            lineage=lineage_report,
+            interrupted_tickets=interrupted_tickets,
         ))
-        role, trust, modality = stratum_for(members[0][1])
-        profile = dict(prior_profile)
-        profile.update(graph_kind='reviewed_folder_group', owner_repo_ids=owners, retained_sources=retained, disabled=False,
-                       source_roots_reviewed=sources, library=library, read_only=True,
-                       stratum=dict(role=role, trust_tier=trust, modality=modality,
-                                    authorship=authorship_for(members[0][1])))
-        with catalog.lock, catalog.connection:
-            catalog.connection.execute('INSERT INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?) '
-                'ON CONFLICT(graph_id) DO UPDATE SET snapshot_id=excluded.snapshot_id,profile_json=excluded.profile_json',
-                (gid, prior_graph['root_key'] if prior_graph else 'folder-group:' + gid,
-                 prior_graph['root_path'] if prior_graph else library, label, str(database), report['snapshot_id'], canonical(profile),
-                 datetime.now(timezone.utc).isoformat()))
-        result.append(dict(graph_id=gid, label=label, snapshot_id=report['snapshot_id'],
-                           status=receipt['status'], parser_version=receipt['parser_version'],
-                           coverage=receipt['coverage'], changed_entity_ids=receipt['changed_entity_ids'],
-                           counts=receipt['counts'], receipt=receipt,
-                           coverage_note='supported code and text; PDFs use the existing paper ingestion workflow',
-                           stratum=profile['stratum'], folders=[str(p) for p, _ in members]))
+
     # Exclude, never delete: retire empty reviewed groups from research visibility.
+    # Under targeted apply, leave unaffected sibling groups and their assignments intact.
     active = {g['graph_id'] for g in result}
-    with catalog.lock, catalog.connection:
-        for graph in catalog.graphs():
+    with catalog_write_lock(catalog.locks_dir), catalog.lock, catalog.connection:
+        if target_groups is not None:
+            candidates_to_retire = [
+                g for g in empty_affected_graphs
+                if g['graph_id'] not in active
+            ]
+        else:
+            candidates_to_retire = catalog.graphs()
+        for graph in candidates_to_retire:
             profile = json.loads(graph['profile_json'])
             if profile.get('graph_kind') == 'reviewed_folder_group' and profile.get('library') == library and graph['graph_id'] not in active:
                 profile.update(disabled=True, exclusion_reason='no accepted non-excluded folders')
@@ -192,6 +492,6 @@ def apply_review(catalog, request):
             'graph_building',
             'no accepted non-excluded folders',
         ))
-        return dict(geographer_version='0.2.0', status='not_applicable', graphs=result, receipt=na_receipt)
+        return dict(geographer_version='0.2.0', status='not_applicable', graphs=result, receipt=na_receipt, membership_transitions=membership_transitions)
     top_status = 'partial' if any(g['status'] == 'partial' for g in result) else 'complete'
-    return dict(geographer_version='0.2.0', status=top_status, graphs=result)
+    return dict(geographer_version='0.2.0', status=top_status, graphs=result, membership_transitions=membership_transitions)

@@ -72,31 +72,43 @@ def _doc_sources(con, doc: int) -> list[int]:
     return sorted({int(i) for i in ids if isinstance(i, int)} | ({row[1]} if isinstance(row[1], int) else set()) | {doc})
 
 
-def resolve_ref(catalog, graph_id: str, ref: str) -> dict:
-    """Resolve ``ref`` in the graph's current snapshot or paper read model.
+def resolve_ref(catalog, graph_id: str, ref: str, *, snapshot_id: str | None = None) -> dict:
+    """Resolve ``ref`` in the graph's current (or specified historical) snapshot or paper read model.
 
-    Returns ``{graph_id, ref, snapshot_id, paper_read_model, fingerprint_json}``. Raises
-    ``ValueError('BRIDGE_ENDPOINT_UNRESOLVED')``.
+    Returns ``{graph_id, ref, snapshot_id, paper_read_model, fingerprint_json}`` (plus
+    ``resolved_entity_id`` / ``aliased_from`` when resolved via a snapshot-scoped rename map).
+    Raises ``ValueError('BRIDGE_ENDPOINT_UNRESOLVED')``.
     """
     kind, parts = parse_ref(ref)
     row = catalog.graph(graph_id)
     out = dict(graph_id=graph_id, ref=ref, snapshot_id=None, paper_read_model=None, fingerprint_json="{}")
     if kind in ("entity", "root"):
-        out["snapshot_id"] = row["snapshot_id"]
+        target_sid = snapshot_id or row["snapshot_id"]
+        out["snapshot_id"] = target_sid
         if kind == "root":
-            if row["paper_database"] and not row["snapshot_id"]:
+            if row["paper_database"] and not target_sid:
                 with _papers(row["paper_database"]) as con:
                     out["paper_read_model"] = paper_read_model(con)
             return out
         from .store import SnapshotStore
-        if not row["snapshot_id"]:
+        if not target_sid:
             raise ValueError("BRIDGE_ENDPOINT_UNRESOLVED")
+        resolved_eid = parts["entity"]
         with SnapshotStore(row["code_database"]) as store:
             found = store.connection.execute("SELECT 1 FROM entities WHERE snapshot_id=? AND entity_id=?",
-                                             (row["snapshot_id"], parts["entity"])).fetchone()
+                                             (target_sid, resolved_eid)).fetchone()
+            if not found and snapshot_id is None and hasattr(catalog, "resolve_entity_identity"):
+                mapped = catalog.resolve_entity_identity(graph_id, resolved_eid, to_snapshot_id=target_sid)
+                if mapped:
+                    found = store.connection.execute("SELECT 1 FROM entities WHERE snapshot_id=? AND entity_id=?",
+                                                     (target_sid, mapped)).fetchone()
+                    if found:
+                        out["aliased_from"] = resolved_eid
+                        resolved_eid = mapped
             if not found:
                 raise ValueError("BRIDGE_ENDPOINT_UNRESOLVED")
-            fp = (store.fingerprints(row["snapshot_id"]) or {}).get(parts["entity"]) or {}
+            fp = (store.fingerprints(target_sid) or {}).get(resolved_eid) or {}
+        out["resolved_entity_id"] = resolved_eid
         out["fingerprint_json"] = json.dumps(dict(sorted(fp.items())), sort_keys=True, separators=(",", ":"))
         return out
     if not row["paper_database"]:

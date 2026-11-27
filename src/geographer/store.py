@@ -7,6 +7,7 @@ import json
 import math
 import sqlite3
 import hashlib
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ class PublicationError(ValueError):
 class SnapshotStore:
     def __init__(self, path: str | Path = ":memory:", schema: Path | None = None, *, cache_mib: int = 64):
         self._columns={}
+        self._atomic_depth = 0
         self.connection = sqlite3.connect(str(path),check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys=ON")
@@ -69,6 +71,68 @@ class SnapshotStore:
     def __exit__(self, *args):
         self.close()
 
+    @contextmanager
+    def atomic_transaction(self):
+        """Run begin/write/materialize/publish inside one SQLite transaction (rollback on crash/abort)."""
+        if self._atomic_depth == 0:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._atomic_depth += 1
+            try:
+                yield
+                self.connection.commit()
+            except BaseException:
+                try:
+                    self.connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                self._atomic_depth -= 1
+            return
+        name = f"atomic_{self._atomic_depth}"
+        self.connection.execute(f"SAVEPOINT {name}")
+        self._atomic_depth += 1
+        try:
+            yield
+            self.connection.execute(f"RELEASE {name}")
+        except BaseException:
+            self.connection.execute(f"ROLLBACK TO {name}")
+            self.connection.execute(f"RELEASE {name}")
+            raise
+        finally:
+            self._atomic_depth -= 1
+
+    @contextmanager
+    def _tx(self, *, immediate: bool = False):
+        if self._atomic_depth > 0:
+            name = f"tx_{self._atomic_depth}"
+            self.connection.execute(f"SAVEPOINT {name}")
+            self._atomic_depth += 1
+            try:
+                yield
+                self.connection.execute(f"RELEASE {name}")
+            except BaseException:
+                self.connection.execute(f"ROLLBACK TO {name}")
+                self.connection.execute(f"RELEASE {name}")
+                raise
+            finally:
+                self._atomic_depth -= 1
+            return
+        if immediate:
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.connection.commit()
+            except BaseException:
+                try:
+                    self.connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+            return
+        with self.connection:
+            yield
+
     def _insert(self, table: str, row: dict):
         if table not in self._columns:
             if table not in {r[0] for r in self.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
@@ -108,7 +172,7 @@ class SnapshotStore:
         sid, mh = self.snapshot_identity(repositories, config, snapshot_id)
         if self.connection.execute("SELECT 1 FROM snapshot_sets WHERE snapshot_id=?", (sid,)).fetchone():
             raise ValueError("Snapshot already exists; read it or choose a new build ID")
-        with self.connection:
+        with self._tx():
             self.connection.execute("INSERT INTO snapshot_sets VALUES(?,?,?,?,?)",
                                     (sid, mh, "building", datetime.now(timezone.utc).isoformat(), canonical(config)))
             for r in repositories:
@@ -120,7 +184,7 @@ class SnapshotStore:
 
     def write_graph(self, sid: str, graph: Graph, failures: dict[str, list[dict]]):
         self.require_building(sid)
-        with self.connection:
+        with self._tx():
             for table, records in (("entities", graph.entities.values()), ("relationships", graph.relationships.values()),
                                    ("evidence", graph.evidence.values())):
                 rows=iter(records)
@@ -330,16 +394,11 @@ class SnapshotStore:
     def publish(self, sid: str):
         self.require_building(sid)
         # An IMMEDIATE transaction prevents facts changing between validation and status update.
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
+        with self._tx(immediate=True):
             problems = self.validate(sid)
             if problems:
                 raise PublicationError(problems)
             self.connection.execute("UPDATE snapshot_sets SET status='complete' WHERE snapshot_id=?", (sid,))
-            self.connection.commit()
-        except BaseException:
-            self.connection.rollback()
-            raise
 
     def graph(self, sid: str, published_only=True) -> Graph:
         if published_only:

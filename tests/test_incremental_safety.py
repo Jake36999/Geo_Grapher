@@ -1,0 +1,740 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from geographer.bridges import resolve_ref
+from geographer.folder_review import apply_review, prune_snapshots
+from geographer.graph_catalog import GraphCatalog
+from geographer.library_papers import prune_paper_generations, publish as publish_paper
+from geographer.locks import GroupLockError, group_write_lock
+from geographer.receipts import parser_version_info, validate_receipt
+from geographer.store import SnapshotStore
+
+
+def _card(source_root: Path, rel: str, *, purpose: str, graph: str) -> dict:
+    return {
+        "source_root": str(source_root),
+        "path": rel,
+        "status": "accepted",
+        "decision": {"purpose": purpose, "graph": graph, "accepted_by": "person"},
+    }
+
+
+def _make_paper_artifact(library: Path, source_root: Path, pdf_name: str, title: str, claim_text: str) -> tuple[Path, str]:
+    derived = library / ".librarian/derived/paper-graph"
+    derived.mkdir(parents=True, exist_ok=True)
+    conv_dir = library / ".librarian/conversions"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    orig = source_root / pdf_name
+    orig.parent.mkdir(parents=True, exist_ok=True)
+    orig.write_bytes(f"%PDF-1.4\n% {title}\n".encode("utf-8"))
+    conv = conv_dir / f"{pdf_name}.md"
+    page_one = f"{title}."
+    page_two = f"{claim_text}"
+    full_text = f"{page_one}\n\n{page_two}"
+    conv.write_text(f"[page 1]\n{page_one}\n\n[page 2]\n{page_two}\n", encoding="utf-8")
+    data = {
+        "file_path": orig.resolve().as_posix(),
+        "source": "librarian_conversion",
+        "source_sha256": hashlib.sha256(orig.read_bytes()).hexdigest(),
+        "page_count": 2,
+        "coverage": {"status": "full_conversion", "reading_status": "complete", "page_verification": False},
+        "original": {"path": orig.resolve().as_posix(), "sha256": hashlib.sha256(orig.read_bytes()).hexdigest(), "authorship": "third_party"},
+        "conversion": {"path": conv.resolve().as_posix(), "sha256": hashlib.sha256(conv.read_bytes()).hexdigest(), "authorship": "generated"},
+        "metadata": {"title": title, "authors": ["Fixture Author"]},
+        "sections": [
+            {
+                "heading": "Introduction",
+                "position": 0,
+                "section_type": "other",
+                "text": full_text,
+                "word_count": len(full_text.split()),
+                "page_start": 1,
+                "page_end": 2,
+                "claims": [{"text": claim_text, "claim_type": "reading_point"}],
+                "concepts": [{"name": f"concept_{pdf_name}", "concept_type": "term"}],
+            }
+        ],
+    }
+    art = derived / f"{pdf_name}.nodes.json"
+    art.write_text(json.dumps(data), encoding="utf-8")
+    return art, hashlib.sha256(art.read_bytes()).hexdigest()
+
+
+def test_row1_delete_file_records_tombstone_and_preserves_pinned_snapshot(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        (root / "keep.py").write_text("def stay():\n    return 1\n", encoding="utf-8")
+        (root / "gone.py").write_text("def vanish():\n    return 2\n", encoding="utf-8")
+        first = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="sys")]})
+        g1 = first["graphs"][0]
+        old_sid = g1["snapshot_id"]
+        cat.pin_snapshot(g1["graph_id"], old_sid, reason="row1-history")
+
+        (root / "gone.py").unlink()
+        second = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="sys")]})
+        g2 = second["graphs"][0]
+        assert validate_receipt(g2["receipt"]) == g2["receipt"]
+        assert g2["tombstones"] and any(t["path"] == "gone.py" for t in g2["tombstones"])
+        assert g2["changed_entity_ids"]["deleted"]
+
+        with SnapshotStore(cat.graph(g2["graph_id"])["code_database"]) as store:
+            active_names = {r[0] for r in store.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (g2["snapshot_id"],))}
+            old_names = {r[0] for r in store.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (old_sid,))}
+        assert not any("vanish" in n for n in active_names)
+        assert any("vanish" in n for n in old_names)
+    finally:
+        cat.close()
+
+
+def test_row2_unique_rename_preserves_resolution_and_pinned_history_while_duplicates_stay_ambiguous(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        unique_body = "def unique_fn():\n    return 42\n"
+        dup_body = "def dup_fn():\n    return 7\n"
+        (root / "alpha.py").write_text(unique_body, encoding="utf-8")
+        (root / "dup1.py").write_text(dup_body, encoding="utf-8")
+        (root / "dup2.py").write_text(dup_body, encoding="utf-8")
+        first = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="renames")]})
+        g1 = first["graphs"][0]
+        gid = g1["graph_id"]
+        old_sid = g1["snapshot_id"]
+
+        with SnapshotStore(cat.graph(gid)["code_database"]) as store:
+            old_eid = store.connection.execute(
+                "SELECT entity_id FROM entities WHERE snapshot_id=? AND rel_path='alpha.py' AND kind='function'",
+                (old_sid,),
+            ).fetchone()[0]
+
+        # Rename alpha.py -> beta.py (unique SHA), and delete+recreate duplicates with shared SHA
+        (root / "alpha.py").unlink()
+        (root / "beta.py").write_text(unique_body, encoding="utf-8")
+        (root / "dup1.py").unlink()
+        (root / "dup2.py").unlink()
+        (root / "dup3.py").write_text(dup_body, encoding="utf-8")
+        (root / "dup4.py").write_text(dup_body, encoding="utf-8")
+
+        second = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="renames")]})
+        g2 = second["graphs"][0]
+        new_sid = g2["snapshot_id"]
+        assert any(r["old_entity_id"] == old_eid for r in g2["renames"])
+        assert len(g2["ambiguous_renames"]) == 1
+
+        # Active ref resolves via snapshot-scoped identity map to new entity in beta.py
+        active_res = resolve_ref(cat, gid, f"entity:{old_eid}")
+        assert active_res["snapshot_id"] == new_sid
+        assert active_res["aliased_from"] == old_eid
+        assert active_res["resolved_entity_id"] != old_eid
+        with SnapshotStore(cat.graph(gid)["code_database"]) as store:
+            resolved_row = store.connection.execute(
+                "SELECT rel_path FROM entities WHERE snapshot_id=? AND entity_id=?",
+                (new_sid, active_res["resolved_entity_id"]),
+            ).fetchone()
+        assert resolved_row is not None and resolved_row[0] == "beta.py"
+
+        # Historical pinned query preserves literal original entity ID and meaning
+        hist_res = resolve_ref(cat, gid, f"entity:{old_eid}", snapshot_id=old_sid)
+        assert hist_res["snapshot_id"] == old_sid
+        assert hist_res["resolved_entity_id"] == old_eid
+        assert "aliased_from" not in hist_res
+    finally:
+        cat.close()
+
+
+def test_row3_parser_version_bump_reparses_all_files_and_records_both_versions(tmp_path, monkeypatch):
+    import geographer.pipeline as gp_pipeline
+    import geographer.incremental as gp_inc
+    import geographer.receipts as gp_receipts
+
+    v1 = dict(parser_version_info(), version_id="1" * 64)
+    v2 = dict(parser_version_info(), version_id="2" * 64)
+    current = [v1]
+    monkeypatch.setattr(gp_receipts, "parser_version_info", lambda: dict(current[0]))
+    monkeypatch.setattr(gp_pipeline, "parser_version_info", lambda: dict(current[0]))
+
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        (root / "a.py").write_text("def fa():\n    return 1\n", encoding="utf-8")
+        (root / "b.py").write_text("def fb():\n    return 2\n", encoding="utf-8")
+        first = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="pver")]})
+        g1 = first["graphs"][0]
+        assert g1["parser_version"]["version_id"] == "1" * 64
+
+        # Unchanged files, bumped parser version -> full reparse (0 reused)
+        current[0] = v2
+        # Patch incremental import reference as well
+        monkeypatch.setattr(gp_receipts, "parser_version_info", lambda: dict(v2))
+        second = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="pver")]})
+        g2 = second["graphs"][0]
+        assert validate_receipt(g2["receipt"]) == g2["receipt"]
+        assert g2["parser_version_changed"] is True
+        assert g2["receipt"]["parser_version"]["version_id"] == "2" * 64
+        assert g2["receipt"]["parser_version"]["previous_parser_version"]["version_id"] == "1" * 64
+        with SnapshotStore(cat.graph(g2["graph_id"])["code_database"]) as store:
+            inc = json.loads(
+                store.connection.execute(
+                    "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id LIKE 'incremental:%'",
+                    (g2["snapshot_id"],),
+                ).fetchone()[0]
+            )
+        assert inc["reused_normal_forms"] == 0
+        assert inc["compatible_normalizer"] is False
+    finally:
+        cat.close()
+
+
+def test_row4_interrupted_write_rolls_back_snapshot_and_records_ticket(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        (root / "m.py").write_text("def base():\n    return 1\n", encoding="utf-8")
+        first = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="crashgrp")]})
+        g1 = first["graphs"][0]
+        gid = g1["graph_id"]
+        old_sid = g1["snapshot_id"]
+        db_path = Path(cat.graph(gid)["code_database"])
+        cat.close()
+
+        # Spawn real subprocess that opens a pending ticket + begins atomic_transaction then sleeps until killed
+        marker = tmp_path / "mid_write.ready"
+        worker_code = f"""
+import time
+from pathlib import Path
+from geographer.graph_catalog import GraphCatalog
+from geographer.locks import catalog_write_lock, group_write_lock
+from geographer.source import Repository
+from geographer.store import SnapshotStore
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+repo = Repository.from_directory(Path({str(root)!r}), {gid + ':crash'!r})
+with group_write_lock(cat.locks_dir, {gid!r}, blocking=False):
+    with catalog_write_lock(cat.locks_dir):
+        cat.open_publication_ticket('t_crash_test', {gid!r}, {old_sid!r}, detail={{'test': 'crash'}})
+    with SnapshotStore(Path({str(db_path)!r})) as store:
+        with store.atomic_transaction():
+            store.begin([repo], {{'stage': 3, 'crash_test': True}})
+            Path({str(marker)!r}).write_text('ready', encoding='utf-8')
+            time.sleep(30)
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        proc = subprocess.Popen([sys.executable, "-c", worker_code], env=env)
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists()
+        proc.kill()
+        proc.wait(timeout=10)
+
+        # Store opens cleanly at old snapshot with zero building rows; next apply succeeds and reconciles interrupted ticket
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        with SnapshotStore(db_path) as store:
+            statuses = [r[0] for r in store.connection.execute("SELECT status FROM snapshot_sets").fetchall()]
+            assert statuses == ["complete"]
+        assert cat.graph(gid)["snapshot_id"] == old_sid
+
+        (root / "m.py").write_text("def base():\n    return 2\n", encoding="utf-8")
+        recovered = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="crashgrp")]})
+        g2 = recovered["graphs"][0]
+        assert any(t["ticket_id"] == "t_crash_test" and t["status"] == "aborted" for t in g2["interrupted_tickets"])
+    finally:
+        cat.close()
+
+
+def test_rows5_and_11_retention_disabled_by_default_and_explicit_prune_keeps_pinned_and_rollback(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        sids = []
+        for i in range(4):
+            (root / "m.py").write_text(f"VAL = {i}\n", encoding="utf-8")
+            res = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="retgrp")]})
+            sids.append(res["graphs"][0]["snapshot_id"])
+            time.sleep(0.01)
+        gid = res["graphs"][0]["graph_id"]
+        db_path = Path(cat.graph(gid)["code_database"])
+
+        # Row 11: default settings retain every snapshot (no automatic prune; opt-in returns disabled=True)
+        assert prune_snapshots(cat, gid)["disabled"] is True
+        with SnapshotStore(db_path) as store:
+            all_sids = {r[0] for r in store.connection.execute("SELECT snapshot_id FROM snapshot_sets").fetchall()}
+        assert set(sids) == all_sids
+
+        # Row 5: pin oldest snapshot sids[0]; explicit prune(keep_last=1) retains sids[0] (pinned), sids[2] (rollback), sids[3] (active) and prunes sids[1]
+        cat.pin_snapshot(gid, sids[0], reason="pinned-baseline")
+        pruned = prune_snapshots(cat, gid, keep_last=1, allow_prune=True)
+        assert sids[1] in pruned["pruned"]
+        assert {sids[0], sids[2], sids[3]}.issubset(set(pruned["retained"]))
+    finally:
+        cat.close()
+
+
+def test_row6_same_group_refused_concurrently_and_different_groups_run_in_parallel(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        ra = tmp_path / "ra"; ra.mkdir(); (ra / "a.py").write_text("A = 1\n", encoding="utf-8")
+        rb = tmp_path / "rb"; rb.mkdir(); (rb / "b.py").write_text("B = 1\n", encoding="utf-8")
+        init_res = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [_card(ra, ".", purpose="own-current", graph="grpA"), _card(rb, ".", purpose="own-current", graph="grpB")],
+        })
+        gid_a = next(g["graph_id"] for g in init_res["graphs"] if g["label"] == "grpA")
+        locks_dir = cat.locks_dir
+        cat.close()
+
+        # Hold grpA lock in a child process and attempt both grpA (refused) and grpB (succeeds concurrently)
+        held_marker = tmp_path / "lock_a.held"
+        release_marker = tmp_path / "lock_a.release"
+        holder_code = f"""
+import time
+from pathlib import Path
+from geographer.locks import group_write_lock
+with group_write_lock(Path({str(locks_dir)!r}), {gid_a!r}, blocking=False):
+    Path({str(held_marker)!r}).write_text('held', encoding='utf-8')
+    while not Path({str(release_marker)!r}).exists():
+        time.sleep(0.02)
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        proc = subprocess.Popen([sys.executable, "-c", holder_code], env=env)
+        try:
+            deadline = time.monotonic() + 10.0
+            while not held_marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert held_marker.exists()
+
+            cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+            (ra / "a.py").write_text("A = 2\n", encoding="utf-8")
+            (rb / "b.py").write_text("B = 2\n", encoding="utf-8")
+            with pytest.raises(GroupLockError, match="GROUP_LOCKED"):
+                apply_review(cat, {
+                    "library": str(lib),
+                    "target_groups": ["grpA"],
+                    "decisions": [_card(ra, ".", purpose="own-current", graph="grpA"), _card(rb, ".", purpose="own-current", graph="grpB")],
+                })
+            # While grpA is still locked in the other process, grpB proceeds concurrently
+            res_b = apply_review(cat, {
+                "library": str(lib),
+                "target_groups": ["grpB"],
+                "decisions": [_card(ra, ".", purpose="own-current", graph="grpA"), _card(rb, ".", purpose="own-current", graph="grpB")],
+            })
+            assert [g["label"] for g in res_b["graphs"]] == ["grpB"]
+        finally:
+            release_marker.write_text("go", encoding="utf-8")
+            proc.wait(timeout=10)
+    finally:
+        cat.close()
+
+
+def test_row7_disk_reserve_refuses_group_and_paper_before_writing(tmp_path, monkeypatch):
+    import geographer.folder_review as gp_fr
+    import geographer.library_papers as gp_lp
+    from collections import namedtuple
+
+    DU = namedtuple("usage", "total used free")
+    real_disk_usage = shutil.disk_usage
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        (root / "m.py").write_text("X = 1\n", encoding="utf-8")
+        # Refuse folder apply under 5 GiB reserve
+        monkeypatch.setattr(gp_fr.shutil, "disk_usage", lambda _p: DU(10 * 1024**3, 5 * 1024**3, 5 * 1024**3))
+        with pytest.raises(ValueError, match="DISK_RESERVE"):
+            apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="third-party", graph="papers_grp")]})
+        assert not cat.graphs()
+
+        # Restore disk_usage, create paper group, then test paper import reserve refusal
+        monkeypatch.setattr(gp_fr.shutil, "disk_usage", real_disk_usage)
+        apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="third-party", graph="papers_grp")]})
+        art, sha = _make_paper_artifact(lib, root, "lowdisk.pdf", "Low Disk Paper", "Claim in low disk test")
+        monkeypatch.setattr(gp_lp.shutil, "disk_usage", lambda _p: DU(10 * 1024**3, 5 * 1024**3, 5 * 1024**3))
+        with pytest.raises(ValueError, match="DISK_RESERVE"):
+            publish_paper(cat, {"library": str(lib), "graph_label": "papers_grp", "artifact": str(art), "artifact_sha256": sha})
+        assert cat.graphs()[0]["paper_database"] is None
+    finally:
+        cat.close()
+
+
+def test_row8_and_11_paper_cas_retry_preserves_both_concurrent_imports_and_double_conflict_refuses(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="research-docs", graph="papers")]})
+
+        art_a, sha_a = _make_paper_artifact(lib, root, "a.pdf", "Paper Alpha", "Alpha claim text")
+        art_b, sha_b = _make_paper_artifact(lib, root, "b.pdf", "Paper Beta", "Beta claim text")
+
+        # Simulate concurrent worker B completing right before worker A attempts CAS #1
+        def concurrent_b(attempt):
+            if attempt == 1:
+                publish_paper(cat, {"library": str(lib), "graph_label": "papers", "artifact": str(art_b), "artifact_sha256": sha_b})
+
+        res_a = publish_paper(
+            cat,
+            {"library": str(lib), "graph_label": "papers", "artifact": str(art_a), "artifact_sha256": sha_a},
+            _before_cas=concurrent_b,
+        )
+        assert res_a["published"] is True
+        active_db = Path(res_a["paper_database"])
+        with sqlite3.connect(active_db) as conn:
+            titles = {r[0] for r in conn.execute("SELECT title FROM documents").fetchall()}
+        assert {"Paper Alpha", "Paper Beta"}.issubset(titles)
+
+        # Row 11: both generations survive and default prune is disabled
+        gid = cat.graphs()[0]["graph_id"]
+        assert prune_paper_generations(cat, gid)["disabled"] is True
+        with cat.lock:
+            gens = cat.connection.execute("SELECT paper_database FROM paper_generations WHERE graph_id=?", (gid,)).fetchall()
+        assert len(gens) >= 2 and all(Path(r[0]).is_file() for r in gens)
+
+        # Explicit Row 5 opt-in prune in disposable store keeps active & rollback and prunes older
+        art_c, sha_c = _make_paper_artifact(lib, root, "c.pdf", "Paper Gamma", "Gamma claim text")
+        res_c = publish_paper(cat, {"library": str(lib), "graph_label": "papers", "artifact": str(art_c), "artifact_sha256": sha_c})
+        assert res_c["documents"] == 3
+        pruned = prune_paper_generations(cat, gid, keep_last=1, allow_prune=True)
+        assert pruned["disabled"] is False and len(pruned["pruned"]) >= 1
+        assert Path(cat.graph(gid)["paper_database"]).is_file()
+    finally:
+        cat.close()
+
+
+def test_row8_double_cas_conflict_refuses_cleanly(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="research-docs", graph="papers")]})
+        gid = cat.graphs()[0]["graph_id"]
+        art_a, sha_a = _make_paper_artifact(lib, root, "a.pdf", "Paper Alpha", "Alpha claim")
+        art_b, sha_b = _make_paper_artifact(lib, root, "b.pdf", "Paper Beta", "Beta claim")
+        art_c, sha_c = _make_paper_artifact(lib, root, "c.pdf", "Paper Gamma", "Gamma claim")
+
+        # Simulate two back-to-back concurrent paper commits racing worker A's CAS #1 and CAS #2
+        def bump_cas(attempt):
+            race_art, race_sha = (art_b, sha_b) if attempt == 1 else (art_c, sha_c)
+            publish_paper(cat, {"library": str(lib), "graph_label": "papers", "artifact": str(race_art), "artifact_sha256": race_sha})
+
+        with pytest.raises(ValueError, match="PAPER_CAS_CONFLICT"):
+            publish_paper(
+                cat,
+                {"library": str(lib), "graph_label": "papers", "artifact": str(art_a), "artifact_sha256": sha_a},
+                _before_cas=bump_cas,
+            )
+        # Active paper DB points to c's commit (b + c published, a refused cleanly, zero orphaned candidates)
+        active_db = cat.graphs()[0]["paper_database"]
+        assert active_db is not None
+        with sqlite3.connect(active_db) as conn:
+            titles = {r[0] for r in conn.execute("SELECT title FROM documents").fetchall()}
+        assert titles == {"Paper Beta", "Paper Gamma"}
+        paper_files = list(Path(active_db).parent.glob("papers-native-*.sqlite"))
+        assert len(paper_files) == 2
+        with cat.lock:
+            staging_rows = cat.connection.execute("SELECT COUNT(*) FROM paper_import_staging WHERE graph_id=?", (gid,)).fetchone()[0]
+        assert staging_rows == 0
+    finally:
+        cat.close()
+
+
+def test_publication_boundary_crash_after_snapshot_commit_before_catalog_update(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        (root / "m.py").write_text("def base():\n    return 1\n", encoding="utf-8")
+        first = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="pubbnd")]})
+        g1 = first["graphs"][0]
+        gid = g1["graph_id"]
+        old_sid = g1["snapshot_id"]
+        db_path = Path(cat.graph(gid)["code_database"])
+        with SnapshotStore(db_path) as store:
+            old_eid = store.connection.execute(
+                "SELECT entity_id FROM entities WHERE snapshot_id=? AND kind='function'",
+                (old_sid,),
+            ).fetchone()[0]
+        cat.close()
+
+        # Modify source so SnapshotStore commits a real new snapshot, then kill process BEFORE catalog update
+        (root / "m.py").write_text("def base():\n    return 2\n", encoding="utf-8")
+        marker = tmp_path / "committed_snap_before_catalog.ready"
+        worker_code = f"""
+import time
+from pathlib import Path
+from geographer.graph_catalog import GraphCatalog
+from geographer.locks import catalog_write_lock, group_write_lock
+from geographer.pipeline import ingest
+from geographer.source import Repository
+from geographer.store import SnapshotStore
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+repo = Repository.from_directory(Path({str(root)!r}), {gid + ':' + 'crash'!r})
+with group_write_lock(cat.locks_dir, {gid!r}, blocking=False):
+    with catalog_write_lock(cat.locks_dir):
+        cat.open_publication_ticket('t_post_commit_crash', {gid!r}, {old_sid!r}, detail={{'phase': 'post_snap'}})
+    with SnapshotStore(Path({str(db_path)!r})) as store:
+        ingest(store, [repo], stage=3, previous_snapshot_id={old_sid!r}, atomic=True)
+    Path({str(marker)!r}).write_text('ready', encoding='utf-8')
+    time.sleep(30)
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        proc = subprocess.Popen([sys.executable, "-c", worker_code], env=env)
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists()
+        proc.kill()
+        proc.wait(timeout=10)
+
+        # Readers still see old_sid (catalog active pointer never moved to uncommitted-to-catalog snapshot)
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        assert cat.graph(gid)["snapshot_id"] == old_sid
+        assert resolve_ref(cat, gid, f"entity:{old_eid}")["snapshot_id"] == old_sid
+
+        # Next apply reconciles ticket as 'aborted' and publishes cleanly
+        (root / "m.py").write_text("def base():\n    return 3\n", encoding="utf-8")
+        recovered = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="pubbnd")]})
+        g2 = recovered["graphs"][0]
+        assert g2["snapshot_id"] != old_sid
+        assert any(t["ticket_id"] == "t_post_commit_crash" and t["status"] == "aborted" for t in g2["interrupted_tickets"])
+        assert cat.graph(gid)["snapshot_id"] == g2["snapshot_id"]
+    finally:
+        cat.close()
+
+
+def test_row6_cross_process_parallel_different_groups_share_catalog(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        ra = tmp_path / "ra"; ra.mkdir(); (ra / "a.py").write_text("A = 1\n", encoding="utf-8")
+        rb = tmp_path / "rb"; rb.mkdir(); (rb / "b.py").write_text("B = 1\n", encoding="utf-8")
+        init_res = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [_card(ra, ".", purpose="own-current", graph="grpA"), _card(rb, ".", purpose="own-current", graph="grpB")],
+        })
+        sid_a1 = next(g["snapshot_id"] for g in init_res["graphs"] if g["label"] == "grpA")
+        sid_b1 = next(g["snapshot_id"] for g in init_res["graphs"] if g["label"] == "grpB")
+        cat.close()
+
+        (ra / "a.py").write_text("A = 2\n", encoding="utf-8")
+        (rb / "b.py").write_text("B = 2\n", encoding="utf-8")
+        go = tmp_path / "go.barrier"
+
+        def spawn_worker(target_label: str, ready_file: Path, out_file: Path) -> subprocess.Popen:
+            code = f"""
+import json, time
+from pathlib import Path
+from geographer.folder_review import apply_review
+from geographer.graph_catalog import GraphCatalog
+
+Path({str(ready_file)!r}).write_text('ready', encoding='utf-8')
+while not Path({str(go)!r}).exists():
+    time.sleep(0.01)
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+try:
+    res = apply_review(cat, {{
+        'library': {str(lib)!r},
+        'target_groups': [{target_label!r}],
+        'decisions': [
+            {{'source_root': {str(ra)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'grpA', 'accepted_by': 'person'}}}},
+            {{'source_root': {str(rb)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'grpB', 'accepted_by': 'person'}}}},
+        ],
+    }})
+    Path({str(out_file)!r}).write_text(json.dumps({{'snapshot_id': res['graphs'][0]['snapshot_id'], 'label': res['graphs'][0]['label']}}), encoding='utf-8')
+finally:
+    cat.close()
+"""
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+            return subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        ra_ready, rb_ready = tmp_path / "ra.ready", tmp_path / "rb.ready"
+        ra_out, rb_out = tmp_path / "ra.out", tmp_path / "rb.out"
+        pa = spawn_worker("grpA", ra_ready, ra_out)
+        pb = spawn_worker("grpB", rb_ready, rb_out)
+        deadline = time.monotonic() + 10.0
+        while not (ra_ready.exists() and rb_ready.exists()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ra_ready.exists() and rb_ready.exists()
+        go.write_text("go", encoding="utf-8")
+        out_a, err_a = pa.communicate(timeout=30)
+        out_b, err_b = pb.communicate(timeout=30)
+        assert pa.returncode == 0, err_a.decode("utf-8", errors="replace")
+        assert pb.returncode == 0, err_b.decode("utf-8", errors="replace")
+
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        by_lbl = {g["label"]: g for g in cat.graphs()}
+        assert by_lbl["grpA"]["snapshot_id"] != sid_a1
+        assert by_lbl["grpB"]["snapshot_id"] != sid_b1
+        assert json.loads(ra_out.read_text(encoding="utf-8"))["snapshot_id"] == by_lbl["grpA"]["snapshot_id"]
+        assert json.loads(rb_out.read_text(encoding="utf-8"))["snapshot_id"] == by_lbl["grpB"]["snapshot_id"]
+    finally:
+        cat.close()
+
+
+def test_row9_interrupted_paper_import_cleans_only_dead_staging_preserves_active_and_legacy(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="research-docs", graph="papers")]})
+        art_a, sha_a = _make_paper_artifact(lib, root, "a.pdf", "Paper A", "Claim A")
+        res_a = publish_paper(cat, {"library": str(lib), "graph_label": "papers", "artifact": str(art_a), "artifact_sha256": sha_a})
+        active_db = Path(res_a["paper_database"])
+        gid = res_a["graph_id"]
+        legacy_file = active_db.parent / "papers-native-legacy-untracked.sqlite"
+        legacy_file.write_bytes(b"legacy")
+        cat.close()
+
+        # Spawn child process that registers staging candidate DB, creates it on disk, then hangs until killed
+        marker = tmp_path / "paper_crash.ready"
+        cand_db = active_db.parent / "papers-native-crashed-cand.sqlite"
+        worker_code = f"""
+import sqlite3, time
+from pathlib import Path
+from geographer.graph_catalog import GraphCatalog
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+cat.record_paper_staging({str(cand_db)!r}, {gid!r}, {str(active_db)!r})
+con = sqlite3.connect({str(cand_db)!r})
+con.execute('CREATE TABLE x(a INT)')
+con.commit()
+con.close()
+Path({str(marker)!r}).write_text('ready', encoding='utf-8')
+time.sleep(30)
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        proc = subprocess.Popen([sys.executable, "-c", worker_code], env=env)
+        deadline = time.monotonic() + 10.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists()
+        proc.kill()
+        proc.wait(timeout=10)
+
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        art_b, sha_b = _make_paper_artifact(lib, root, "b.pdf", "Paper B", "Claim B")
+        res_b = publish_paper(cat, {"library": str(lib), "graph_label": "papers", "artifact": str(art_b), "artifact_sha256": sha_b})
+        assert not cand_db.exists()
+        assert active_db.exists() and legacy_file.exists()
+        assert Path(res_b["paper_database"]).exists()
+    finally:
+        cat.close()
+
+
+def test_row10_and_target_groups_preserve_siblings_run_lineage_sweep_and_handle_moves(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        ra = tmp_path / "ra"; ra.mkdir(); (ra / "api.py").write_text("def endpoint(x):\n    return x + 1\n", encoding="utf-8")
+        rb = tmp_path / "rb"; rb.mkdir(); (rb / "client.py").write_text("def call_api(y):\n    return y\n", encoding="utf-8")
+        rc = tmp_path / "rc"; rc.mkdir(); (rc / "util.py").write_text("def helper():\n    return 0\n", encoding="utf-8")
+        init = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [
+                _card(ra, ".", purpose="own-current", graph="grpA"),
+                _card(rb, ".", purpose="own-current", graph="grpB"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        by_lbl = {g["label"]: g for g in init["graphs"]}
+        gid_a, gid_b, gid_c = by_lbl["grpA"]["graph_id"], by_lbl["grpB"]["graph_id"], by_lbl["grpC"]["graph_id"]
+        sid_b_before, sid_c_before = cat.graph(gid_b)["snapshot_id"], cat.graph(gid_c)["snapshot_id"]
+
+        with SnapshotStore(cat.graph(gid_a)["code_database"]) as sa, SnapshotStore(cat.graph(gid_b)["code_database"]) as sb:
+            eid_a = sa.connection.execute("SELECT entity_id FROM entities WHERE snapshot_id=? AND kind='function'", (by_lbl["grpA"]["snapshot_id"],)).fetchone()[0]
+            eid_b = sb.connection.execute("SELECT entity_id FROM entities WHERE snapshot_id=? AND kind='function'", (sid_b_before,)).fetchone()[0]
+
+        bid = cat.add_bridge(gid_a, f"entity:{eid_a}", gid_b, f"entity:{eid_b}", "reference", "client calls endpoint", [{"test": "row10"}])
+        assert cat.bridge_state(bid) == "accepted"
+
+        # Targeted update on grpA only (unchanged signature on endpoint -> bridge stays accepted; siblings B & C untouched)
+        (ra / "api.py").write_text("def endpoint(x):\n    return x + 99\n", encoding="utf-8")
+        upd = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpA"],
+            "decisions": [
+                _card(ra, ".", purpose="own-current", graph="grpA"),
+                _card(rb, ".", purpose="own-current", graph="grpB"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        assert [g["label"] for g in upd["graphs"]] == ["grpA"]
+        g_a2 = upd["graphs"][0]
+        assert validate_receipt(g_a2["receipt"]) == g_a2["receipt"]
+        assert g_a2["changed_entity_ids"]["changed"]
+        assert any(d["artifact_id"] == bid for d in g_a2["dependants"])
+        assert g_a2["lineage"] is not None
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+        assert cat.graph(gid_c)["snapshot_id"] == sid_c_before
+
+        # Folder move/exclusion across groups with target_groups: move r_move from grpA to grpC, leaving grpB untouched
+        rm = tmp_path / "r_move"; rm.mkdir(); (rm / "m.py").write_text("MOVE = 1\n", encoding="utf-8")
+        apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpA"],
+            "decisions": [
+                _card(ra, ".", purpose="own-current", graph="grpA"),
+                _card(rm, ".", purpose="own-current", graph="grpA"),
+            ],
+        })
+        move_res = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpC"],
+            "decisions": [
+                _card(ra, ".", purpose="own-current", graph="grpA"),
+                _card(rm, ".", purpose="own-current", graph="grpC"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        rebuilt_labels = {g["label"] for g in move_res["graphs"]}
+        assert rebuilt_labels == {"grpA", "grpC"}
+        assert any(t["from_label"] == "grpA" and t["to_graph"] == "grpC" for t in move_res["membership_transitions"])
+        with SnapshotStore(cat.graph(gid_a)["code_database"]) as sa:
+            names_a = {r[0] for r in sa.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (cat.graph(gid_a)["snapshot_id"],))}
+        assert not any("MOVE" in n for n in names_a)
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+
+        # Explicit exclusion of rm under target_groups=['grpC'] drops rm from grpC, leaving grpB intact
+        excl_res = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpC"],
+            "decisions": [
+                _card(rm, ".", purpose="exclude", graph="grpC"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        assert [g["label"] for g in excl_res["graphs"]] == ["grpC"]
+        assert any(t["from_label"] == "grpC" and t["to_graph"] is None for t in excl_res["membership_transitions"])
+        with SnapshotStore(cat.graph(gid_c)["code_database"]) as sc:
+            names_c = {r[0] for r in sc.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (cat.graph(gid_c)["snapshot_id"],))}
+        assert not any("MOVE" in n for n in names_c)
+        assert any("helper" in n for n in names_c)
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+
+        # Excluding the remaining root rc retires grpC as disabled=True without touching grpB
+        retire_res = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpC"],
+            "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
+        })
+        assert retire_res["status"] == "not_applicable"
+        assert json.loads(cat.graph(gid_c)["profile_json"])["disabled"] is True
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+        assert json.loads(cat.graph(gid_b)["profile_json"]).get("disabled") is False
+    finally:
+        cat.close()
