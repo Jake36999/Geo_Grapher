@@ -103,21 +103,45 @@ def test_row2_unique_rename_preserves_resolution_and_pinned_history_while_duplic
     try:
         lib = tmp_path / "lib"; lib.mkdir()
         root = tmp_path / "src"; root.mkdir()
+        caller_root = tmp_path / "callers"; caller_root.mkdir()
         unique_body = "def unique_fn():\n    return 42\n"
         dup_body = "def dup_fn():\n    return 7\n"
         (root / "alpha.py").write_text(unique_body, encoding="utf-8")
         (root / "dup1.py").write_text(dup_body, encoding="utf-8")
         (root / "dup2.py").write_text(dup_body, encoding="utf-8")
-        first = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="renames")]})
-        g1 = first["graphs"][0]
-        gid = g1["graph_id"]
-        old_sid = g1["snapshot_id"]
+        (caller_root / "consumer.py").write_text("def use_unique():\n    return 1\n", encoding="utf-8")
+        first = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [
+                _card(root, ".", purpose="own-current", graph="renames"),
+                _card(caller_root, ".", purpose="own-current", graph="callers"),
+            ],
+        })
+        by_lbl = {g["label"]: g for g in first["graphs"]}
+        gid = by_lbl["renames"]["graph_id"]
+        caller_gid = by_lbl["callers"]["graph_id"]
+        old_sid = by_lbl["renames"]["snapshot_id"]
+        caller_sid = by_lbl["callers"]["snapshot_id"]
+        cat.pin_snapshot(gid, old_sid, reason="pinned-rename-history")
 
         with SnapshotStore(cat.graph(gid)["code_database"]) as store:
             old_eid = store.connection.execute(
                 "SELECT entity_id FROM entities WHERE snapshot_id=? AND rel_path='alpha.py' AND kind='function'",
                 (old_sid,),
             ).fetchone()[0]
+            dup_eid = store.connection.execute(
+                "SELECT entity_id FROM entities WHERE snapshot_id=? AND rel_path='dup1.py' AND kind='function'",
+                (old_sid,),
+            ).fetchone()[0]
+        with SnapshotStore(cat.graph(caller_gid)["code_database"]) as cstore:
+            caller_eid = cstore.connection.execute(
+                "SELECT entity_id FROM entities WHERE snapshot_id=? AND kind='function'",
+                (caller_sid,),
+            ).fetchone()[0]
+
+        # Accepted inbound bridge from `callers` targeting the renamed entity in `renames`
+        bid = cat.add_bridge(caller_gid, f"entity:{caller_eid}", gid, f"entity:{old_eid}", "reference", "caller invokes unique_fn", [{"test": "row2-inbound"}])
+        assert cat.bridge_state(bid) == "accepted"
 
         # Rename alpha.py -> beta.py (unique SHA), and delete+recreate duplicates with shared SHA
         (root / "alpha.py").unlink()
@@ -127,17 +151,27 @@ def test_row2_unique_rename_preserves_resolution_and_pinned_history_while_duplic
         (root / "dup3.py").write_text(dup_body, encoding="utf-8")
         (root / "dup4.py").write_text(dup_body, encoding="utf-8")
 
-        second = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="renames")]})
+        second = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["renames"],
+            "decisions": [
+                _card(root, ".", purpose="own-current", graph="renames"),
+                _card(caller_root, ".", purpose="own-current", graph="callers"),
+            ],
+        })
         g2 = second["graphs"][0]
         new_sid = g2["snapshot_id"]
         assert any(r["old_entity_id"] == old_eid for r in g2["renames"])
         assert len(g2["ambiguous_renames"]) == 1
 
-        # Active ref resolves via snapshot-scoped identity map to new entity in beta.py
-        active_res = resolve_ref(cat, gid, f"entity:{old_eid}")
+        # Inbound bridge remains accepted and resolves dynamically to the new frozen entity ID in beta.py
+        assert cat.bridge_state(bid) == "accepted"
+        bridge_row = cat.connection.execute("SELECT target_ref FROM bridges WHERE bridge_id=?", (bid,)).fetchone()
+        active_res = resolve_ref(cat, gid, bridge_row["target_ref"])
         assert active_res["snapshot_id"] == new_sid
         assert active_res["aliased_from"] == old_eid
         assert active_res["resolved_entity_id"] != old_eid
+        assert active_res["resolved_entity_id"].startswith("entity:") and len(active_res["resolved_entity_id"]) == len("entity:") + 64
         with SnapshotStore(cat.graph(gid)["code_database"]) as store:
             resolved_row = store.connection.execute(
                 "SELECT rel_path FROM entities WHERE snapshot_id=? AND entity_id=?",
@@ -145,10 +179,20 @@ def test_row2_unique_rename_preserves_resolution_and_pinned_history_while_duplic
             ).fetchone()
         assert resolved_row is not None and resolved_row[0] == "beta.py"
 
+        # Duplicate entities remain ambiguous (old dup1.py entity does NOT auto-alias to dup3/dup4)
+        with pytest.raises(ValueError, match="BRIDGE_ENDPOINT_UNRESOLVED"):
+            resolve_ref(cat, gid, f"entity:{dup_eid}")
+
         # Historical pinned query preserves literal original entity ID and meaning
         hist_res = resolve_ref(cat, gid, f"entity:{old_eid}", snapshot_id=old_sid)
         assert hist_res["snapshot_id"] == old_sid
         assert hist_res["resolved_entity_id"] == old_eid
+        with SnapshotStore(cat.graph(gid)["code_database"]) as store:
+            hist_row = store.connection.execute(
+                "SELECT rel_path FROM entities WHERE snapshot_id=? AND entity_id=?",
+                (old_sid, hist_res["resolved_entity_id"]),
+            ).fetchone()
+        assert hist_row is not None and hist_row[0] == "alpha.py"
         assert "aliased_from" not in hist_res
     finally:
         cat.close()
@@ -733,8 +777,275 @@ def test_row10_and_target_groups_preserve_siblings_run_lineage_sweep_and_handle_
             "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
         })
         assert retire_res["status"] == "not_applicable"
+        assert gid_c in retire_res["retired_graphs"]
         assert json.loads(cat.graph(gid_c)["profile_json"])["disabled"] is True
         assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
         assert json.loads(cat.graph(gid_b)["profile_json"]).get("disabled") is False
+    finally:
+        cat.close()
+
+
+def test_stale_group_publication_race_two_process_reloads_and_cas_guards(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        root = tmp_path / "src"; root.mkdir()
+        (root / "m.py").write_text("V = 1\n", encoding="utf-8")
+        init_res = apply_review(cat, {"library": str(lib), "decisions": [_card(root, ".", purpose="own-current", graph="raced")]})
+        g1 = init_res["graphs"][0]
+        gid = g1["graph_id"]
+        sid_1 = g1["snapshot_id"]
+        cat.close()
+
+        # Process A enters apply_review after reading S1, pauses right before acquiring group_write_lock;
+        # Process B publishes S2 and adds a retained/profile marker in catalog while A is stalled.
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        a_ready = tmp_path / "a_paused.ready"
+        a_go = tmp_path / "a_resume.go"
+        a_out = tmp_path / "a_result.json"
+        b_out = tmp_path / "b_result.json"
+
+        code_a = f"""
+import json, time
+from pathlib import Path
+from geographer.folder_review import apply_review
+from geographer.graph_catalog import GraphCatalog
+
+def before_lock(_gid, _label):
+    Path({str(a_ready)!r}).write_text('paused', encoding='utf-8')
+    while not Path({str(a_go)!r}).exists():
+        time.sleep(0.02)
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+try:
+    res = apply_review(
+        cat,
+        {{'library': {str(lib)!r}, 'target_groups': ['raced'], 'decisions': [{{'source_root': {str(root)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'raced', 'accepted_by': 'person'}}}}]}},
+        _before_group_lock=before_lock,
+    )
+    g = res['graphs'][0]
+    Path({str(a_out)!r}).write_text(json.dumps({{
+        'snapshot_id': g['snapshot_id'],
+        'previous_snapshot_id': g['previous_snapshot_id'],
+        'receipt': g['receipt'],
+    }}), encoding='utf-8')
+finally:
+    cat.close()
+"""
+        proc_a = subprocess.Popen([sys.executable, "-c", code_a], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10.0
+        while not a_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert a_ready.exists()
+
+        # Process B mutates code and writes S2 + newer profile marker while A is paused before lock
+        (root / "m.py").write_text("V = 2\n", encoding="utf-8")
+        code_b = f"""
+import json
+from pathlib import Path
+from geographer.folder_review import apply_review
+from geographer.graph_catalog import GraphCatalog
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+try:
+    res = apply_review(
+        cat,
+        {{'library': {str(lib)!r}, 'target_groups': ['raced'], 'decisions': [{{'source_root': {str(root)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'raced', 'accepted_by': 'person'}}}}]}},
+    )
+    sid2 = res['graphs'][0]['snapshot_id']
+    with cat.lock, cat.connection:
+        cat.connection.execute(
+            "UPDATE graphs SET profile_json=json_set(profile_json,'$.newer_writer','procB_S2') WHERE graph_id=?",
+            ({gid!r},),
+        )
+    Path({str(b_out)!r}).write_text(json.dumps({{'snapshot_id': sid2}}), encoding='utf-8')
+finally:
+    cat.close()
+"""
+        pb = subprocess.run([sys.executable, "-c", code_b], env=env, capture_output=True, text=True, timeout=30)
+        assert pb.returncode == 0, pb.stderr
+        sid_2 = json.loads(b_out.read_text(encoding="utf-8"))["snapshot_id"]
+        assert sid_2 != sid_1
+
+        # Mutate file for A's post-lock reload & resume A
+        (root / "m.py").write_text("V = 3\n", encoding="utf-8")
+        a_go.write_text("go", encoding="utf-8")
+        out_a, err_a = proc_a.communicate(timeout=30)
+        assert proc_a.returncode == 0, err_a.decode("utf-8", errors="replace")
+
+        res_a = json.loads(a_out.read_text(encoding="utf-8"))
+        sid_3 = res_a["snapshot_id"]
+        assert sid_3 != sid_2 and sid_3 != sid_1
+        assert res_a["previous_snapshot_id"] == sid_2
+
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        row = cat.graph(gid)
+        assert row["snapshot_id"] == sid_3
+        # Profile retains Process B's newer field (not clobbered by A's pre-lock read)
+        assert json.loads(row["profile_json"]).get("newer_writer") == "procB_S2"
+        # Receipt predecessor in SnapshotStore incremental analysis + ticket points to S2
+        from geographer.model import digest as geo_digest
+        with SnapshotStore(row["code_database"]) as store:
+            inc = store.connection.execute(
+                "SELECT result_json FROM analysis_results WHERE snapshot_id=? AND analysis_id=?",
+                (sid_3, "incremental:" + geo_digest(sid_2)),
+            ).fetchone()
+            assert inc is not None
+        ticket = cat.connection.execute(
+            "SELECT prior_snapshot_id, status FROM publication_tickets WHERE candidate_snapshot_id=?",
+            (sid_3,),
+        ).fetchone()
+        assert ticket is not None and ticket["prior_snapshot_id"] == sid_2 and ticket["status"] == "committed"
+
+        # Conditional catalog CAS guard rejects update if catalog row changes between reload and commit
+        (root / "m.py").write_text("V = 4\n", encoding="utf-8")
+        def corrupt_baseline(_gid, _label, _prior_sid, _new_sid):
+            with cat.lock, cat.connection:
+                cat.connection.execute(
+                    "UPDATE graphs SET profile_json=json_set(profile_json,'$.external_bump',1) WHERE graph_id=?",
+                    (_gid,),
+                )
+        with pytest.raises(ValueError, match="GROUP_STALE_CONFLICT"):
+            apply_review(
+                cat,
+                {"library": str(lib), "target_groups": ["raced"], "decisions": [_card(root, ".", purpose="own-current", graph="raced")]},
+                _before_publish=corrupt_baseline,
+            )
+        assert cat.graph(gid)["snapshot_id"] == sid_3
+        assert json.loads(cat.graph(gid)["profile_json"]).get("external_bump") == 1
+    finally:
+        cat.close()
+
+
+def test_group_retirement_skips_when_second_apply_adds_member_before_retire(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        rb = tmp_path / "rb"; rb.mkdir(); (rb / "b.py").write_text("B = 1\n", encoding="utf-8")
+        rc = tmp_path / "rc"; rc.mkdir(); (rc / "c.py").write_text("C = 1\n", encoding="utf-8")
+        rnew = tmp_path / "rnew"; rnew.mkdir(); (rnew / "n.py").write_text("NEW = 1\n", encoding="utf-8")
+        init_res = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [
+                _card(rb, ".", purpose="own-current", graph="grpB"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        by_lbl = {g["label"]: g for g in init_res["graphs"]}
+        gid_b, gid_c = by_lbl["grpB"]["graph_id"], by_lbl["grpC"]["graph_id"]
+        sid_b_before = by_lbl["grpB"]["snapshot_id"]
+
+        # While retiring grpC (after main loop), a second apply adds rnew to grpC right before retirement lock
+        def concurrent_add(rgid, _label):
+            if rgid == gid_c:
+                cat2 = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+                try:
+                    apply_review(cat2, {
+                        "library": str(lib),
+                        "target_groups": ["grpC"],
+                        "decisions": [_card(rnew, ".", purpose="own-current", graph="grpC")],
+                    })
+                finally:
+                    cat2.close()
+
+        excl_res = apply_review(
+            cat,
+            {
+                "library": str(lib),
+                "target_groups": ["grpC"],
+                "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
+            },
+            _before_retire=concurrent_add,
+        )
+        assert gid_c not in excl_res["retired_graphs"]
+        assert any(s["graph_id"] == gid_c and s["reason"] == "concurrent_member_added" for s in excl_res["retirement_skipped"])
+        prof_c = json.loads(cat.graph(gid_c)["profile_json"])
+        assert prof_c["disabled"] is False
+        assert any(Path(s["root"]).resolve() == rnew.resolve() for s in prof_c["source_roots_reviewed"])
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+    finally:
+        cat.close()
+
+
+def test_move_between_two_groups_stop_after_first_publish_and_reconcile(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        ra = tmp_path / "ra"; ra.mkdir(); (ra / "a.py").write_text("A = 1\n", encoding="utf-8")
+        rm = tmp_path / "rm"; rm.mkdir(); (rm / "m.py").write_text("MOVE = 1\n", encoding="utf-8")
+        rb = tmp_path / "rb"; rb.mkdir(); (rb / "b.py").write_text("B = 1\n", encoding="utf-8")
+        rc = tmp_path / "rc"; rc.mkdir(); (rc / "c.py").write_text("C = 1\n", encoding="utf-8")
+        init_res = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [
+                _card(ra, ".", purpose="own-current", graph="grpA"),
+                _card(rm, ".", purpose="own-current", graph="grpA"),
+                _card(rb, ".", purpose="own-current", graph="grpB"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        by_lbl = {g["label"]: g for g in init_res["graphs"]}
+        gid_a, gid_b, gid_c = by_lbl["grpA"]["graph_id"], by_lbl["grpB"]["graph_id"], by_lbl["grpC"]["graph_id"]
+        sid_a1, sid_b1, sid_c1 = by_lbl["grpA"]["snapshot_id"], by_lbl["grpB"]["snapshot_id"], by_lbl["grpC"]["snapshot_id"]
+        cat.close()
+
+        # Subprocess starts moving rm from grpA -> grpC, then hard-exits right after first group (grpA) publishes
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        crash_code = f"""
+import os
+from geographer.folder_review import apply_review
+from geographer.graph_catalog import GraphCatalog
+
+def crash_after_first(_gid, _label, _sid):
+    os._exit(42)
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+apply_review(
+    cat,
+    {{
+        'library': {str(lib)!r},
+        'target_groups': ['grpC'],
+        'decisions': [
+            {{'source_root': {str(ra)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'grpA', 'accepted_by': 'person'}}}},
+            {{'source_root': {str(rm)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'grpC', 'accepted_by': 'person'}}}},
+            {{'source_root': {str(rc)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'grpC', 'accepted_by': 'person'}}}},
+        ],
+    }},
+    _after_group_publish=crash_after_first,
+)
+"""
+        proc = subprocess.run([sys.executable, "-c", crash_code], env=env, capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 42
+
+        # Intermediate state: grpA advanced cleanly without rm; grpC is still at sid_c1 without rm; grpB untouched; zero pending tickets
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        assert cat.graph(gid_a)["snapshot_id"] != sid_a1
+        assert cat.graph(gid_c)["snapshot_id"] == sid_c1
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b1
+        with SnapshotStore(cat.graph(gid_a)["code_database"]) as sa:
+            names_a = {r[0] for r in sa.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (cat.graph(gid_a)["snapshot_id"],))}
+        assert not any("MOVE" in n for n in names_a)
+        with SnapshotStore(cat.graph(gid_c)["code_database"]) as sc:
+            names_c_mid = {r[0] for r in sc.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (sid_c1,))}
+        assert not any("MOVE" in n for n in names_c_mid)
+        pending = cat.connection.execute("SELECT COUNT(*) FROM publication_tickets WHERE status='pending'").fetchone()[0]
+        assert pending == 0
+
+        # Reconciling apply completes the move into grpC cleanly without touching grpB
+        rec_res = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpC"],
+            "decisions": [
+                _card(ra, ".", purpose="own-current", graph="grpA"),
+                _card(rm, ".", purpose="own-current", graph="grpC"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        assert "grpC" in {g["label"] for g in rec_res["graphs"]}
+        assert cat.graph(gid_c)["snapshot_id"] != sid_c1
+        with SnapshotStore(cat.graph(gid_c)["code_database"]) as sc:
+            names_c_end = {r[0] for r in sc.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (cat.graph(gid_c)["snapshot_id"],))}
+        assert any("MOVE" in n for n in names_c_end)
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b1
     finally:
         cat.close()

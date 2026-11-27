@@ -187,11 +187,15 @@ def sweep(catalog: GraphCatalog, graph_id: str, old_sid: str | None, new_sid: st
                 return UNKNOWN
             cp, rule = mapping[eid]
             if cp is None:
+                aliased = catalog.resolve_entity_identity(gid, eid, from_snapshot_id=base, to_snapshot_id=new)
+                if aliased and aliased in ne:
+                    cp, rule = aliased, "unique_content_hash"
+            if cp is None:
                 t = "MISSING"
             elif fn.get(cp) is None or fb.get(eid) is None:
                 t = "UNKNOWN"
             else:
-                t = tier(fb[eid], fn[cp], be[eid].start_line, ne[cp].start_line, rule == "unique_ast")
+                t = tier(fb[eid], fn[cp], be[eid].start_line, ne[cp].start_line, rule in ("unique_ast", "unique_content_hash"))
             return OUTCOME[t][p["contract"]]
         try:
             resolved = resolve_ref(catalog, gid, ref)

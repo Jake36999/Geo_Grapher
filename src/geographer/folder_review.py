@@ -193,7 +193,15 @@ def _reviewed(decision):
             and policy.get('mode') == 'agent')
 
 
-def apply_review(catalog, request):
+def apply_review(
+    catalog,
+    request,
+    *,
+    _before_group_lock=None,
+    _before_publish=None,
+    _before_retire=None,
+    _after_group_publish=None,
+):
     library = str(Path(request['library']).resolve()); groups = defaultdict(list)
     decisions = request['decisions']; roots = []
     target_groups = request.get('target_groups')
@@ -262,6 +270,7 @@ def apply_review(catalog, request):
                     })
                     affected_by_transition_gids.add(graph['graph_id'])
 
+    reconstructed_donor_labels = set()
     if target_groups is not None:
         wanted_lower = {t.strip().casefold() for t in target_groups}
         wanted_ids = {t.strip() for t in target_groups} | affected_by_transition_gids
@@ -300,6 +309,7 @@ def apply_review(catalog, request):
                     remaining_members.append((src_path, dict(source_root=str(src_path), path='.', status='accepted', decision=synth_decision)))
             if remaining_members:
                 groups[old_label] = remaining_members
+                reconstructed_donor_labels.add(old_label)
         target_labels = [
             label for label in sorted(groups)
             if label.casefold() in wanted_lower
@@ -315,62 +325,112 @@ def apply_review(catalog, request):
         empty_affected_graphs = []
 
     result = []
+    max_concurrent = int(request.get('max_concurrent_groups', 4))
     for label in target_labels:
-        members = list(groups[label])
-        prior_graph = next(iter(existing_by_label[label.casefold()]), None)
-        prior_profile = json.loads(prior_graph['profile_json']) if prior_graph else {}
-        gid = prior_graph['graph_id'] if prior_graph else 'g_' + digest('reviewed-folder-group-v1', library, label)[:24]
-        retained = prior_profile.get('retained_sources', [])
-        if prior_graph and prior_profile.get('graph_kind', 'project') in {'project','derived'}:
-            retained = [dict(root=prior_graph['root_path'], repo_id=gid,
-                exclude_globs=prior_profile.get('exclude_globs', []), source_roots=prior_profile.get('source_roots', ['']),
-                include_globs=prior_profile.get('include_globs', ['*']))]
-        for old in retained:
-            target = Path(old['root']).resolve()
-            # Drop previously retained folders that were moved to another group or explicitly excluded.
-            reassigned = target in new_root_assignment and (
-                new_root_assignment[target] is None or new_root_assignment[target].casefold() != label.casefold()
-            )
-            if reassigned:
-                continue
-            if not any(path == target for path, _ in members):
-                members.append((target, dict(decision=members[0][1]['decision'])))
-        retained_updated = [
-            old for old in retained
-            if not (Path(old['root']).resolve() in new_root_assignment and (
-                new_root_assignment[Path(old['root']).resolve()] is None
-                or new_root_assignment[Path(old['root']).resolve()].casefold() != label.casefold()
-            ))
-        ]
-        repositories = []; sources = []; raw_bytes = 0
-        for target, card in sorted(members, key=lambda item: str(item[0])):
-            children = [child for child, _ in roots if child != target and child.is_relative_to(target)]
-            children += [child for child in withheld if child != target and child.is_relative_to(target)]
-            excludes = [value for child in children
-                        for value in (child.relative_to(target).as_posix(), child.relative_to(target).as_posix() + '/*')]
-            # The survey's own partition excludes: a parent's partition leaves out its sibling
-            # partitions, each a separate decision (relative to this partition's own root).
-            excludes += [g for g in (card.get('partition') or {}).get('exclude_globs', []) if isinstance(g, str)]
-            excludes += ['librarian-app', 'librarian-app/*', 'test-results', 'test-results/*', '*.log', '*.blend*']
-            original = next((r for r in retained if Path(r['root']).resolve() == target), {})
-            excludes += original.get('exclude_globs', [])
-            member_id = original.get('repo_id', gid + ':' + digest(str(target))[:12])
-            repo = Repository.from_directory(target, member_id, exclude_globs=tuple(excludes),
-                source_roots=tuple(original.get('source_roots', [''])), include_globs=tuple(original.get('include_globs', ['*'])))
-            raw_bytes += sum(len(b) for b in repo.files.values())
-            repositories.append(repo); sources.append(dict(root=str(target), repo_id=member_id, exclude_globs=excludes))
-        prior_snapshot_id = prior_graph['snapshot_id'] if prior_graph else None
-        database = Path(prior_graph['code_database']) if prior_graph else catalog.path.parent / 'graphs' / gid / 'code.sqlite'
-        peak_estimated = 100 * 1024 * 1024 + _db_peak_footprint(database) + (64 * 1024 * 1024 if database.is_file() else 0) + 20 * raw_bytes
-        if shutil.disk_usage(catalog.path.parent).free - peak_estimated < DISK_RESERVE_BYTES:
-            raise ValueError('DISK_RESERVE: estimated peak write would leave less than 5 GiB')
-        database.parent.mkdir(parents=True, exist_ok=True)
-
-        max_concurrent = int(request.get('max_concurrent_groups', 4))
+        prior_graph_pre = next(iter(existing_by_label[label.casefold()]), None)
+        gid = prior_graph_pre['graph_id'] if prior_graph_pre else 'g_' + digest('reviewed-folder-group-v1', library, label)[:24]
+        if _before_group_lock is not None:
+            _before_group_lock(gid, label)
+        published_snap_id = None
         with bounded_concurrency_slot(catalog.locks_dir, max_concurrent=max_concurrent), group_write_lock(catalog.locks_dir, gid, blocking=False):
+            with catalog_write_lock(catalog.locks_dir):
+                fresh_graphs = catalog.graphs()
+                interrupted_tickets = catalog.reconcile_tickets(gid)
+            fresh_choices = [g for g in fresh_graphs if g['label'].casefold() == label.casefold()]
+            if len(fresh_choices) > 1:
+                raise ValueError('GRAPH_LABEL_AMBIGUOUS: choose a unique graph label')
+            prior_graph = fresh_choices[0] if fresh_choices else None
+            if prior_graph is not None and prior_graph['graph_id'] != gid:
+                raise ValueError('GROUP_STALE_CONFLICT: graph_id changed concurrently during preparation')
+            baseline_exists = prior_graph is not None
+            prior_snapshot_id = prior_graph['snapshot_id'] if prior_graph else None
+            prior_profile_json = prior_graph['profile_json'] if prior_graph else None
+            prior_profile = json.loads(prior_profile_json) if prior_graph else {}
+
+            if prior_graph is not None and not catalog.owns_store(prior_graph):
+                raise ValueError('GRAPH_ASSIGNMENT_READ_ONLY: registered external stores cannot be expanded')
+            if label in reconstructed_donor_labels and prior_graph is not None:
+                stratum = prior_profile.get('stratum') or {}
+                synth_purpose = next(
+                    (p for p, (r, t, m) in STRATA.items()
+                     if (r, t, m) == (stratum.get('role'), stratum.get('trust_tier'), stratum.get('modality'))),
+                    'third-party',
+                )
+                synth_decision = dict(
+                    purpose=synth_purpose,
+                    graph=label,
+                    authorship=stratum.get('authorship'),
+                    accepted_by='person',
+                )
+                members = []
+                for src in prior_profile.get('source_roots_reviewed', []):
+                    src_path = Path(src['root']).resolve()
+                    reassigned = src_path in new_root_assignment and (
+                        new_root_assignment[src_path] is None
+                        or new_root_assignment[src_path].casefold() != label.casefold()
+                    )
+                    if not reassigned and src_path.exists():
+                        members.append((src_path, dict(source_root=str(src_path), path='.', status='accepted', decision=synth_decision)))
+                if not members:
+                    if all(g['graph_id'] != prior_graph['graph_id'] for g in empty_affected_graphs):
+                        empty_affected_graphs.append(prior_graph)
+                    continue
+            else:
+                members = list(groups[label])
+
+            if prior_graph is not None:
+                wanted = stratum_for(members[0][1])
+                original = prior_profile.get('stratum', dict(role='current', trust_tier='gold', modality='code'))
+                if tuple(original.get(k) for k in ('role', 'trust_tier', 'modality')) != wanted:
+                    raise ValueError('GROUP_STRATUM_CONFLICT: the existing graph has another stratum; choose a separate graph')
+
+            retained = prior_profile.get('retained_sources', [])
+            if prior_graph and prior_profile.get('graph_kind', 'project') in {'project', 'derived'}:
+                retained = [dict(root=prior_graph['root_path'], repo_id=gid,
+                    exclude_globs=prior_profile.get('exclude_globs', []), source_roots=prior_profile.get('source_roots', ['']),
+                    include_globs=prior_profile.get('include_globs', ['*']))]
+            for old in retained:
+                target = Path(old['root']).resolve()
+                # Drop previously retained folders that were moved to another group or explicitly excluded.
+                reassigned = target in new_root_assignment and (
+                    new_root_assignment[target] is None or new_root_assignment[target].casefold() != label.casefold()
+                )
+                if reassigned:
+                    continue
+                if not any(path == target for path, _ in members):
+                    members.append((target, dict(decision=members[0][1]['decision'])))
+            retained_updated = [
+                old for old in retained
+                if not (Path(old['root']).resolve() in new_root_assignment and (
+                    new_root_assignment[Path(old['root']).resolve()] is None
+                    or new_root_assignment[Path(old['root']).resolve()].casefold() != label.casefold()
+                ))
+            ]
+            repositories = []; sources = []; raw_bytes = 0
+            for target, card in sorted(members, key=lambda item: str(item[0])):
+                children = [child for child, _ in roots if child != target and child.is_relative_to(target)]
+                children += [child for child in withheld if child != target and child.is_relative_to(target)]
+                excludes = [value for child in children
+                            for value in (child.relative_to(target).as_posix(), child.relative_to(target).as_posix() + '/*')]
+                # The survey's own partition excludes: a parent's partition leaves out its sibling
+                # partitions, each a separate decision (relative to this partition's own root).
+                excludes += [g for g in (card.get('partition') or {}).get('exclude_globs', []) if isinstance(g, str)]
+                excludes += ['librarian-app', 'librarian-app/*', 'test-results', 'test-results/*', '*.log', '*.blend*']
+                original = next((r for r in retained if Path(r['root']).resolve() == target), {})
+                excludes += original.get('exclude_globs', [])
+                member_id = original.get('repo_id', gid + ':' + digest(str(target))[:12])
+                repo = Repository.from_directory(target, member_id, exclude_globs=tuple(excludes),
+                    source_roots=tuple(original.get('source_roots', [''])), include_globs=tuple(original.get('include_globs', ['*'])))
+                raw_bytes += sum(len(b) for b in repo.files.values())
+                repositories.append(repo); sources.append(dict(root=str(target), repo_id=member_id, exclude_globs=excludes))
+            database = Path(prior_graph['code_database']) if prior_graph else catalog.path.parent / 'graphs' / gid / 'code.sqlite'
+            peak_estimated = 100 * 1024 * 1024 + _db_peak_footprint(database) + (64 * 1024 * 1024 if database.is_file() else 0) + 20 * raw_bytes
+            if shutil.disk_usage(catalog.path.parent).free - peak_estimated < DISK_RESERVE_BYTES:
+                raise ValueError('DISK_RESERVE: estimated peak write would leave less than 5 GiB')
+            database.parent.mkdir(parents=True, exist_ok=True)
+
             ticket_id = 't_' + uuid.uuid4().hex
             with catalog_write_lock(catalog.locks_dir):
-                interrupted_tickets = catalog.reconcile_tickets(gid)
                 catalog.open_publication_ticket(ticket_id, gid, prior_snapshot_id, detail={'label': label, 'library': library})
             prior_parser_version = None
             rename_mappings = []
@@ -426,72 +486,162 @@ def apply_review(catalog, request):
                                source_roots_reviewed=sources, library=library, read_only=True,
                                stratum=dict(role=role, trust_tier=trust, modality=modality,
                                             authorship=authorship_for(members[0][1])))
-                with catalog_write_lock(catalog.locks_dir), catalog.lock, catalog.connection:
+                if _before_publish is not None:
+                    _before_publish(gid, label, prior_snapshot_id, report['snapshot_id'])
+                with catalog_write_lock(catalog.locks_dir), catalog.lock:
                     catalog.connection.execute('BEGIN IMMEDIATE')
-                    catalog.connection.execute('INSERT INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?) '
-                        'ON CONFLICT(graph_id) DO UPDATE SET snapshot_id=excluded.snapshot_id,profile_json=excluded.profile_json',
-                        (gid, prior_graph['root_key'] if prior_graph else 'folder-group:' + gid,
-                         prior_graph['root_path'] if prior_graph else library, label, str(database), report['snapshot_id'], canonical(profile),
-                         datetime.now(timezone.utc).isoformat()))
-                    if rename_mappings:
-                        catalog.connection.executemany(
-                            "INSERT OR REPLACE INTO entity_identity_map(graph_id,from_snapshot_id,to_snapshot_id,old_entity_id,new_entity_id,match_kind,content_sha256) VALUES(?,?,?,?,?,?,?)",
-                            ((gid, prior_snapshot_id, report['snapshot_id'], old_eid, new_eid, kind, sha) for old_eid, new_eid, kind, sha in rename_mappings),
+                    try:
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        if not baseline_exists:
+                            cur = catalog.connection.execute(
+                                'INSERT OR IGNORE INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?)',
+                                (gid, 'folder-group:' + gid, library, label, str(database),
+                                 report['snapshot_id'], canonical(profile), now_iso),
+                            )
+                            if cur.rowcount != 1:
+                                raise ValueError('GROUP_STALE_CONFLICT: graph row was created concurrently during preparation')
+                        else:
+                            cur = catalog.connection.execute(
+                                'UPDATE graphs SET snapshot_id=?, profile_json=?, created_at=? '
+                                'WHERE graph_id=? AND snapshot_id IS ? AND profile_json=?',
+                                (report['snapshot_id'], canonical(profile), now_iso, gid, prior_snapshot_id, prior_profile_json),
+                            )
+                            if cur.rowcount != 1:
+                                raise ValueError('GROUP_STALE_CONFLICT: graph catalog row changed since preparation baseline')
+                        if rename_mappings:
+                            catalog.connection.executemany(
+                                "INSERT OR REPLACE INTO entity_identity_map(graph_id,from_snapshot_id,to_snapshot_id,old_entity_id,new_entity_id,match_kind,content_sha256) VALUES(?,?,?,?,?,?,?)",
+                                ((gid, prior_snapshot_id, report['snapshot_id'], old_eid, new_eid, kind, sha) for old_eid, new_eid, kind, sha in rename_mappings),
+                            )
+                        catalog.connection.execute(
+                            "UPDATE publication_tickets SET candidate_snapshot_id=?, status='committed', updated_at=? WHERE ticket_id=?",
+                            (report['snapshot_id'], now_iso, ticket_id),
                         )
-                    catalog.connection.execute(
-                        "UPDATE publication_tickets SET candidate_snapshot_id=?, status='committed', updated_at=? WHERE ticket_id=?",
-                        (report['snapshot_id'], datetime.now(timezone.utc).isoformat(), ticket_id),
-                    )
-                    catalog.connection.commit()
+                        catalog.connection.commit()
+                    except BaseException:
+                        if catalog.connection.in_transaction:
+                            catalog.connection.rollback()
+                        raise
             except BaseException:
                 with catalog_write_lock(catalog.locks_dir):
                     catalog.complete_publication_ticket(ticket_id, None, status='aborted', detail={'label': label, 'library': library, 'aborted': True})
                 raise
 
-        lineage_report = None
-        if prior_snapshot_id and prior_snapshot_id != report['snapshot_id']:
-            try:
-                lineage_report = sweep(catalog, gid, prior_snapshot_id, report['snapshot_id'])
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                lineage_report = {'error': f'LINEAGE_SWEEP_FAILED: {str(exc)[:300]}'}
-        dependants = _dependants_for(catalog, gid)
-        result.append(dict(
-            graph_id=gid, label=label, snapshot_id=report['snapshot_id'],
-            status=receipt['status'], parser_version=receipt['parser_version'],
-            coverage=receipt['coverage'], changed_entity_ids=receipt['changed_entity_ids'],
-            counts=receipt['counts'], receipt=receipt,
-            coverage_note='supported code and text; PDFs use the existing paper ingestion workflow',
-            stratum=profile['stratum'], folders=[str(p) for p, _ in members],
-            renames=[{'old_entity_id': o, 'new_entity_id': n, 'match_kind': k, 'sha256': s} for o, n, k, s in rename_mappings],
-            ambiguous_renames=inc_meta.get('ambiguous_renames', []),
-            tombstones=inc_meta.get('deleted_tombstones', []),
-            parser_version_changed=bool(inc_meta.get('parser_version_changed', False)),
-            dependants=dependants,
-            lineage=lineage_report,
-            interrupted_tickets=interrupted_tickets,
-        ))
+            published_snap_id = report['snapshot_id']
+            lineage_report = None
+            if prior_snapshot_id and prior_snapshot_id != report['snapshot_id']:
+                try:
+                    lineage_report = sweep(catalog, gid, prior_snapshot_id, report['snapshot_id'])
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    lineage_report = {'error': f'LINEAGE_SWEEP_FAILED: {str(exc)[:300]}'}
+            dependants = _dependants_for(catalog, gid)
+            result.append(dict(
+                graph_id=gid, label=label, snapshot_id=report['snapshot_id'],
+                previous_snapshot_id=prior_snapshot_id,
+                status=receipt['status'], parser_version=receipt['parser_version'],
+                coverage=receipt['coverage'], changed_entity_ids=receipt['changed_entity_ids'],
+                counts=receipt['counts'], receipt=receipt,
+                coverage_note='supported code and text; PDFs use the existing paper ingestion workflow',
+                stratum=profile['stratum'], folders=[str(p) for p, _ in members],
+                renames=[{'old_entity_id': o, 'new_entity_id': n, 'match_kind': k, 'sha256': s} for o, n, k, s in rename_mappings],
+                ambiguous_renames=inc_meta.get('ambiguous_renames', []),
+                tombstones=inc_meta.get('deleted_tombstones', []),
+                parser_version_changed=bool(inc_meta.get('parser_version_changed', False)),
+                dependants=dependants,
+                lineage=lineage_report,
+                interrupted_tickets=interrupted_tickets,
+            ))
+        if published_snap_id is not None and _after_group_publish is not None:
+            _after_group_publish(gid, label, published_snap_id)
 
     # Exclude, never delete: retire empty reviewed groups from research visibility.
     # Under targeted apply, leave unaffected sibling groups and their assignments intact.
+    # Protect each retirement with its per-group lock, a fresh membership check, and conditional catalog CAS.
     active = {g['graph_id'] for g in result}
-    with catalog_write_lock(catalog.locks_dir), catalog.lock, catalog.connection:
-        if target_groups is not None:
-            candidates_to_retire = [
-                g for g in empty_affected_graphs
-                if g['graph_id'] not in active
-            ]
-        else:
-            candidates_to_retire = catalog.graphs()
-        for graph in candidates_to_retire:
-            profile = json.loads(graph['profile_json'])
-            if profile.get('graph_kind') == 'reviewed_folder_group' and profile.get('library') == library and graph['graph_id'] not in active:
-                profile.update(disabled=True, exclusion_reason='no accepted non-excluded folders')
-                catalog.connection.execute('UPDATE graphs SET profile_json=? WHERE graph_id=?', (canonical(profile), graph['graph_id']))
+    retired_graphs = []
+    retirement_skipped = []
+    with catalog_write_lock(catalog.locks_dir):
+        candidates_to_retire = list(empty_affected_graphs) if target_groups is not None else catalog.graphs()
+    seen_retire_ids = set()
+    for graph in candidates_to_retire:
+        rgid = graph['graph_id']
+        if rgid in seen_retire_ids or rgid in active:
+            continue
+        seen_retire_ids.add(rgid)
+        pre_prof = json.loads(graph['profile_json'])
+        if (pre_prof.get('graph_kind') != 'reviewed_folder_group'
+                or pre_prof.get('library') != library
+                or pre_prof.get('disabled')):
+            continue
+        if _before_retire is not None:
+            _before_retire(rgid, graph['label'])
+        with group_write_lock(catalog.locks_dir, rgid, blocking=False):
+            with catalog_write_lock(catalog.locks_dir), catalog.lock:
+                catalog.connection.execute('BEGIN IMMEDIATE')
+                try:
+                    fresh = catalog.connection.execute(
+                        'SELECT snapshot_id, profile_json FROM graphs WHERE graph_id=?',
+                        (rgid,),
+                    ).fetchone()
+                    if fresh is None:
+                        catalog.connection.rollback()
+                        continue
+                    fresh_sid = fresh['snapshot_id']
+                    fresh_pjson = fresh['profile_json']
+                    fresh_prof = json.loads(fresh_pjson)
+                    if (fresh_prof.get('graph_kind') != 'reviewed_folder_group'
+                            or fresh_prof.get('library') != library
+                            or fresh_prof.get('disabled')):
+                        catalog.connection.rollback()
+                        continue
+                    remaining_live = []
+                    seen_roots = set()
+                    for src in (*fresh_prof.get('source_roots_reviewed', []), *fresh_prof.get('retained_sources', [])):
+                        src_path = Path(src['root']).resolve()
+                        if src_path in seen_roots:
+                            continue
+                        seen_roots.add(src_path)
+                        reassigned = src_path in new_root_assignment and (
+                            new_root_assignment[src_path] is None
+                            or new_root_assignment[src_path].casefold() != graph['label'].casefold()
+                        )
+                        if not reassigned and src_path.exists():
+                            remaining_live.append(str(src_path))
+                    if remaining_live:
+                        catalog.connection.rollback()
+                        retirement_skipped.append({
+                            'graph_id': rgid,
+                            'label': graph['label'],
+                            'reason': 'concurrent_member_added',
+                            'remaining_roots': remaining_live,
+                        })
+                        continue
+                    fresh_prof.update(disabled=True, exclusion_reason='no accepted non-excluded folders')
+                    cur = catalog.connection.execute(
+                        'UPDATE graphs SET profile_json=? WHERE graph_id=? AND snapshot_id IS ? AND profile_json=?',
+                        (canonical(fresh_prof), rgid, fresh_sid, fresh_pjson),
+                    )
+                    if cur.rowcount != 1:
+                        raise ValueError('GROUP_STALE_CONFLICT: retirement baseline changed concurrently')
+                    catalog.connection.commit()
+                    retired_graphs.append(rgid)
+                except BaseException:
+                    if catalog.connection.in_transaction:
+                        catalog.connection.rollback()
+                    raise
     if not result:
         na_receipt = validate_receipt(build_not_applicable_receipt(
             'graph_building',
             'no accepted non-excluded folders',
         ))
-        return dict(geographer_version='0.2.0', status='not_applicable', graphs=result, receipt=na_receipt, membership_transitions=membership_transitions)
+        return dict(
+            geographer_version='0.2.0', status='not_applicable', graphs=result,
+            receipt=na_receipt, membership_transitions=membership_transitions,
+            retired_graphs=retired_graphs, retirement_skipped=retirement_skipped,
+        )
     top_status = 'partial' if any(g['status'] == 'partial' for g in result) else 'complete'
-    return dict(geographer_version='0.2.0', status=top_status, graphs=result, membership_transitions=membership_transitions)
+    return dict(
+        geographer_version='0.2.0', status=top_status, graphs=result,
+        membership_transitions=membership_transitions,
+        retired_graphs=retired_graphs, retirement_skipped=retirement_skipped,
+    )
