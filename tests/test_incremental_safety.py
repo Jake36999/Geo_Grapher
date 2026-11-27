@@ -917,7 +917,102 @@ finally:
         cat.close()
 
 
-def test_group_retirement_skips_when_second_apply_adds_member_before_retire(tmp_path):
+def test_stale_membership_race_two_process_refuses_and_preserves_added_folder(tmp_path):
+    cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+    try:
+        lib = tmp_path / "lib"; lib.mkdir()
+        rx = tmp_path / "rx"; rx.mkdir(); (rx / "x.py").write_text("ONLY_X = 1\n", encoding="utf-8")
+        ry = tmp_path / "ry"; ry.mkdir(); (ry / "y.py").write_text("ADDED_Y = 2\n", encoding="utf-8")
+        init_res = apply_review(cat, {"library": str(lib), "decisions": [_card(rx, ".", purpose="own-current", graph="raced")]})
+        gid = init_res["graphs"][0]["graph_id"]
+        sid_1 = init_res["graphs"][0]["snapshot_id"]
+        cat.close()
+
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        a_ready = tmp_path / "a_mem_paused.ready"
+        a_go = tmp_path / "a_mem_resume.go"
+        a_out = tmp_path / "a_mem_result.json"
+
+        code_a = f"""
+import json, time
+from pathlib import Path
+from geographer.folder_review import apply_review
+from geographer.graph_catalog import GraphCatalog
+
+def before_lock(_gid, _label):
+    Path({str(a_ready)!r}).write_text('paused', encoding='utf-8')
+    while not Path({str(a_go)!r}).exists():
+        time.sleep(0.02)
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+try:
+    try:
+        apply_review(
+            cat,
+            {{'library': {str(lib)!r}, 'target_groups': ['raced'], 'decisions': [{{'source_root': {str(rx)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'raced', 'accepted_by': 'person'}}}}]}},
+            _before_group_lock=before_lock,
+        )
+        Path({str(a_out)!r}).write_text(json.dumps({{'raised': False}}), encoding='utf-8')
+    except ValueError as exc:
+        Path({str(a_out)!r}).write_text(json.dumps({{'raised': True, 'error': str(exc)}}), encoding='utf-8')
+finally:
+    cat.close()
+"""
+        proc_a = subprocess.Popen([sys.executable, "-c", code_a], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10.0
+        while not a_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert a_ready.exists()
+
+        # Process B adds ry to the same group while A is paused before acquiring the group lock
+        code_b = f"""
+import json
+from pathlib import Path
+from geographer.folder_review import apply_review
+from geographer.graph_catalog import GraphCatalog
+
+cat = GraphCatalog({str(tmp_path / 'catalog/catalog.sqlite')!r})
+try:
+    res = apply_review(
+        cat,
+        {{'library': {str(lib)!r}, 'target_groups': ['raced'], 'decisions': [
+            {{'source_root': {str(rx)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'raced', 'accepted_by': 'person'}}}},
+            {{'source_root': {str(ry)!r}, 'path': '.', 'status': 'accepted', 'decision': {{'purpose': 'own-current', 'graph': 'raced', 'accepted_by': 'person'}}}},
+        ]}},
+    )
+    Path({str(tmp_path / 'b_mem_result.json')!r}).write_text(json.dumps({{'snapshot_id': res['graphs'][0]['snapshot_id']}}), encoding='utf-8')
+finally:
+    cat.close()
+"""
+        pb = subprocess.run([sys.executable, "-c", code_b], env=env, capture_output=True, text=True, timeout=30)
+        assert pb.returncode == 0, pb.stderr
+        sid_2 = json.loads((tmp_path / "b_mem_result.json").read_text(encoding="utf-8"))["snapshot_id"]
+        assert sid_2 != sid_1
+
+        a_go.write_text("go", encoding="utf-8")
+        _out_a, err_a = proc_a.communicate(timeout=30)
+        assert proc_a.returncode == 0, err_a.decode("utf-8", errors="replace")
+        res_a = json.loads(a_out.read_text(encoding="utf-8"))
+        assert res_a["raised"] is True
+        assert "GROUP_STALE_CONFLICT" in res_a["error"]
+
+        cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+        row = cat.graph(gid)
+        assert row["snapshot_id"] == sid_2
+        prof = json.loads(row["profile_json"])
+        reviewed = {Path(s["root"]).resolve() for s in prof["source_roots_reviewed"]}
+        assert reviewed == {rx.resolve(), ry.resolve()}
+        with SnapshotStore(row["code_database"]) as store:
+            names = {r[0] for r in store.connection.execute("SELECT qualified_name FROM entities WHERE snapshot_id=?", (sid_2,))}
+        assert any("ONLY_X" in n for n in names)
+        assert any("ADDED_Y" in n for n in names)
+        pending = cat.connection.execute("SELECT COUNT(*) FROM publication_tickets WHERE status='pending'").fetchone()[0]
+        assert pending == 0
+    finally:
+        cat.close()
+
+
+def test_group_retirement_refuses_on_concurrent_new_or_same_root_and_preserves_full_review(tmp_path):
     cat = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
     try:
         lib = tmp_path / "lib"; lib.mkdir()
@@ -935,8 +1030,8 @@ def test_group_retirement_skips_when_second_apply_adds_member_before_retire(tmp_
         gid_b, gid_c = by_lbl["grpB"]["graph_id"], by_lbl["grpC"]["graph_id"]
         sid_b_before = by_lbl["grpB"]["snapshot_id"]
 
-        # While retiring grpC (after main loop), a second apply adds rnew to grpC right before retirement lock
-        def concurrent_add(rgid, _label):
+        # Subcase A: while retiring grpC, a second writer adds a new root rnew -> must refuse GROUP_STALE_CONFLICT
+        def concurrent_add_new(rgid, _label):
             if rgid == gid_c:
                 cat2 = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
                 try:
@@ -948,21 +1043,98 @@ def test_group_retirement_skips_when_second_apply_adds_member_before_retire(tmp_
                 finally:
                     cat2.close()
 
-        excl_res = apply_review(
-            cat,
-            {
-                "library": str(lib),
-                "target_groups": ["grpC"],
-                "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
-            },
-            _before_retire=concurrent_add,
-        )
-        assert gid_c not in excl_res["retired_graphs"]
-        assert any(s["graph_id"] == gid_c and s["reason"] == "concurrent_member_added" for s in excl_res["retirement_skipped"])
-        prof_c = json.loads(cat.graph(gid_c)["profile_json"])
-        assert prof_c["disabled"] is False
-        assert any(Path(s["root"]).resolve() == rnew.resolve() for s in prof_c["source_roots_reviewed"])
+        with pytest.raises(ValueError, match="GROUP_STALE_CONFLICT"):
+            apply_review(
+                cat,
+                {
+                    "library": str(lib),
+                    "target_groups": ["grpC"],
+                    "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
+                },
+                _before_retire=concurrent_add_new,
+            )
+        prof_c_a = json.loads(cat.graph(gid_c)["profile_json"])
+        assert prof_c_a["disabled"] is False
+        assert any(Path(s["root"]).resolve() == rnew.resolve() for s in prof_c_a["source_roots_reviewed"])
         assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+
+        # Restore grpC to [rc] only for Subcase B (same-root concurrent updates)
+        reseed = apply_review(cat, {
+            "library": str(lib),
+            "target_groups": ["grpC"],
+            "decisions": [
+                _card(rnew, ".", purpose="exclude", graph="grpC"),
+                _card(rc, ".", purpose="own-current", graph="grpC"),
+            ],
+        })
+        assert json.loads(cat.graph(gid_c)["profile_json"])["disabled"] is False
+        sid_c_reseed = reseed["graphs"][0]["snapshot_id"]
+
+        # Subcase B1: concurrent writer updates same root rc with modified content before retirement lock
+        (rc / "c.py").write_text("C = 2\n", encoding="utf-8")
+        def concurrent_same_root_modified(rgid, _label):
+            if rgid == gid_c:
+                cat2 = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+                try:
+                    apply_review(cat2, {
+                        "library": str(lib),
+                        "target_groups": ["grpC"],
+                        "decisions": [_card(rc, ".", purpose="own-current", graph="grpC")],
+                    })
+                finally:
+                    cat2.close()
+
+        with pytest.raises(ValueError, match="GROUP_STALE_CONFLICT"):
+            apply_review(
+                cat,
+                {
+                    "library": str(lib),
+                    "target_groups": ["grpC"],
+                    "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
+                },
+                _before_retire=concurrent_same_root_modified,
+            )
+        row_c_b1 = cat.graph(gid_c)
+        assert row_c_b1["snapshot_id"] != sid_c_reseed
+        assert json.loads(row_c_b1["profile_json"])["disabled"] is False
+
+        # Subcase B2: concurrent writer re-assigns the exact same unmodified root rc before retirement lock
+        created_before_b2 = row_c_b1["created_at"]
+        def concurrent_same_root_unmodified(rgid, _label):
+            if rgid == gid_c:
+                cat2 = GraphCatalog(tmp_path / "catalog/catalog.sqlite")
+                try:
+                    apply_review(cat2, {
+                        "library": str(lib),
+                        "target_groups": ["grpC"],
+                        "decisions": [_card(rc, ".", purpose="own-current", graph="grpC")],
+                    })
+                finally:
+                    cat2.close()
+
+        with pytest.raises(ValueError, match="GROUP_STALE_CONFLICT"):
+            apply_review(
+                cat,
+                {
+                    "library": str(lib),
+                    "target_groups": ["grpC"],
+                    "decisions": [_card(rc, ".", purpose="exclude", graph="grpC")],
+                },
+                _before_retire=concurrent_same_root_unmodified,
+            )
+        row_c_b2 = cat.graph(gid_c)
+        assert row_c_b2["created_at"] > created_before_b2
+        assert json.loads(row_c_b2["profile_json"])["disabled"] is False
+
+        # Subcase C: full-review apply (target_groups=None) omitting grpC still retires grpC while keeping grpB active
+        full_res = apply_review(cat, {
+            "library": str(lib),
+            "decisions": [_card(rb, ".", purpose="own-current", graph="grpB")],
+        })
+        assert gid_c in full_res["retired_graphs"]
+        assert json.loads(cat.graph(gid_c)["profile_json"])["disabled"] is True
+        assert cat.graph(gid_b)["snapshot_id"] == sid_b_before
+        assert json.loads(cat.graph(gid_b)["profile_json"])["disabled"] is False
     finally:
         cat.close()
 

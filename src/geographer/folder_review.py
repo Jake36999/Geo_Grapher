@@ -1,6 +1,6 @@
 """Apply explicit human folder decisions through the existing immutable ingester."""
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import shutil
@@ -21,6 +21,20 @@ from .source import Repository, valid_path
 from .store import SnapshotStore
 
 DISK_RESERVE_BYTES = 5 * 1024**3
+
+
+def _profile_roots(profile: dict) -> set[Path]:
+    return {
+        Path(src['root']).resolve()
+        for src in (*profile.get('source_roots_reviewed', []), *profile.get('retained_sources', []))
+    }
+
+
+def _next_created_at(prior_created_at: str | None) -> str:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if prior_created_at and now_iso <= prior_created_at:
+        return (datetime.fromisoformat(prior_created_at) + timedelta(microseconds=1)).isoformat()
+    return now_iso
 
 
 def _db_peak_footprint(db_path: Path) -> int:
@@ -325,10 +339,15 @@ def apply_review(
         empty_affected_graphs = []
 
     result = []
+    expected_snapshots = request.get('expected_snapshots')
     max_concurrent = int(request.get('max_concurrent_groups', 4))
     for label in target_labels:
         prior_graph_pre = next(iter(existing_by_label[label.casefold()]), None)
         gid = prior_graph_pre['graph_id'] if prior_graph_pre else 'g_' + digest('reviewed-folder-group-v1', library, label)[:24]
+        pre_exists = prior_graph_pre is not None
+        pre_profile = json.loads(prior_graph_pre['profile_json']) if prior_graph_pre else {}
+        pre_roots = _profile_roots(pre_profile)
+        pre_disabled = bool(pre_profile.get('disabled'))
         if _before_group_lock is not None:
             _before_group_lock(gid, label)
         published_snap_id = None
@@ -345,7 +364,19 @@ def apply_review(
             baseline_exists = prior_graph is not None
             prior_snapshot_id = prior_graph['snapshot_id'] if prior_graph else None
             prior_profile_json = prior_graph['profile_json'] if prior_graph else None
+            prior_created_at = prior_graph['created_at'] if prior_graph else None
             prior_profile = json.loads(prior_profile_json) if prior_graph else {}
+            if isinstance(expected_snapshots, dict):
+                if gid in expected_snapshots and prior_snapshot_id != expected_snapshots[gid]:
+                    raise ValueError('GROUP_STALE_CONFLICT: active snapshot does not match expected baseline')
+                if label in expected_snapshots and prior_snapshot_id != expected_snapshots[label]:
+                    raise ValueError('GROUP_STALE_CONFLICT: active snapshot does not match expected baseline')
+            if baseline_exists != pre_exists:
+                raise ValueError('GROUP_STALE_CONFLICT: graph existence changed concurrently before lock')
+            fresh_roots = _profile_roots(prior_profile)
+            fresh_disabled = bool(prior_profile.get('disabled'))
+            if baseline_exists and (fresh_roots != pre_roots or fresh_disabled != pre_disabled):
+                raise ValueError('GROUP_STALE_CONFLICT: group membership or state changed concurrently before lock')
 
             if prior_graph is not None and not catalog.owns_store(prior_graph):
                 raise ValueError('GRAPH_ASSIGNMENT_READ_ONLY: registered external stores cannot be expanded')
@@ -491,7 +522,7 @@ def apply_review(
                 with catalog_write_lock(catalog.locks_dir), catalog.lock:
                     catalog.connection.execute('BEGIN IMMEDIATE')
                     try:
-                        now_iso = datetime.now(timezone.utc).isoformat()
+                        now_iso = _next_created_at(prior_created_at)
                         if not baseline_exists:
                             cur = catalog.connection.execute(
                                 'INSERT OR IGNORE INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?)',
@@ -503,8 +534,8 @@ def apply_review(
                         else:
                             cur = catalog.connection.execute(
                                 'UPDATE graphs SET snapshot_id=?, profile_json=?, created_at=? '
-                                'WHERE graph_id=? AND snapshot_id IS ? AND profile_json=?',
-                                (report['snapshot_id'], canonical(profile), now_iso, gid, prior_snapshot_id, prior_profile_json),
+                                'WHERE graph_id=? AND snapshot_id IS ? AND profile_json=? AND created_at IS ?',
+                                (report['snapshot_id'], canonical(profile), now_iso, gid, prior_snapshot_id, prior_profile_json, prior_created_at),
                             )
                             if cur.rowcount != 1:
                                 raise ValueError('GROUP_STALE_CONFLICT: graph catalog row changed since preparation baseline')
@@ -556,31 +587,34 @@ def apply_review(
 
     # Exclude, never delete: retire empty reviewed groups from research visibility.
     # Under targeted apply, leave unaffected sibling groups and their assignments intact.
-    # Protect each retirement with its per-group lock, a fresh membership check, and conditional catalog CAS.
+    # Protect each retirement with its per-group lock, full baseline CAS, and full-review preservation.
     active = {g['graph_id'] for g in result}
     retired_graphs = []
     retirement_skipped = []
-    with catalog_write_lock(catalog.locks_dir):
-        candidates_to_retire = list(empty_affected_graphs) if target_groups is not None else catalog.graphs()
+    candidates_to_retire = list(empty_affected_graphs) if target_groups is not None else list(existing_by_id.values())
     seen_retire_ids = set()
     for graph in candidates_to_retire:
         rgid = graph['graph_id']
         if rgid in seen_retire_ids or rgid in active:
             continue
         seen_retire_ids.add(rgid)
-        pre_prof = json.loads(graph['profile_json'])
+        base_graph = existing_by_id.get(rgid, graph)
+        base_sid = base_graph['snapshot_id']
+        base_pjson = base_graph['profile_json']
+        base_created_at = base_graph['created_at']
+        pre_prof = json.loads(base_pjson)
         if (pre_prof.get('graph_kind') != 'reviewed_folder_group'
                 or pre_prof.get('library') != library
                 or pre_prof.get('disabled')):
             continue
         if _before_retire is not None:
-            _before_retire(rgid, graph['label'])
+            _before_retire(rgid, base_graph['label'])
         with group_write_lock(catalog.locks_dir, rgid, blocking=False):
             with catalog_write_lock(catalog.locks_dir), catalog.lock:
                 catalog.connection.execute('BEGIN IMMEDIATE')
                 try:
                     fresh = catalog.connection.execute(
-                        'SELECT snapshot_id, profile_json FROM graphs WHERE graph_id=?',
+                        'SELECT snapshot_id, profile_json, created_at FROM graphs WHERE graph_id=?',
                         (rgid,),
                     ).fetchone()
                     if fresh is None:
@@ -588,38 +622,44 @@ def apply_review(
                         continue
                     fresh_sid = fresh['snapshot_id']
                     fresh_pjson = fresh['profile_json']
+                    fresh_created_at = fresh['created_at']
+                    if (fresh_sid, fresh_pjson, fresh_created_at) != (base_sid, base_pjson, base_created_at):
+                        catalog.connection.rollback()
+                        raise ValueError('GROUP_STALE_CONFLICT: group changed concurrently before retirement')
                     fresh_prof = json.loads(fresh_pjson)
                     if (fresh_prof.get('graph_kind') != 'reviewed_folder_group'
                             or fresh_prof.get('library') != library
                             or fresh_prof.get('disabled')):
                         catalog.connection.rollback()
                         continue
-                    remaining_live = []
-                    seen_roots = set()
-                    for src in (*fresh_prof.get('source_roots_reviewed', []), *fresh_prof.get('retained_sources', [])):
-                        src_path = Path(src['root']).resolve()
-                        if src_path in seen_roots:
+                    if target_groups is not None:
+                        remaining_live = []
+                        seen_roots = set()
+                        for src in (*fresh_prof.get('source_roots_reviewed', []), *fresh_prof.get('retained_sources', [])):
+                            src_path = Path(src['root']).resolve()
+                            if src_path in seen_roots:
+                                continue
+                            seen_roots.add(src_path)
+                            reassigned = src_path in new_root_assignment and (
+                                new_root_assignment[src_path] is None
+                                or new_root_assignment[src_path].casefold() != base_graph['label'].casefold()
+                            )
+                            if not reassigned and src_path.exists():
+                                remaining_live.append(str(src_path))
+                        if remaining_live:
+                            catalog.connection.rollback()
+                            retirement_skipped.append({
+                                'graph_id': rgid,
+                                'label': base_graph['label'],
+                                'reason': 'remaining_members',
+                                'remaining_roots': remaining_live,
+                            })
                             continue
-                        seen_roots.add(src_path)
-                        reassigned = src_path in new_root_assignment and (
-                            new_root_assignment[src_path] is None
-                            or new_root_assignment[src_path].casefold() != graph['label'].casefold()
-                        )
-                        if not reassigned and src_path.exists():
-                            remaining_live.append(str(src_path))
-                    if remaining_live:
-                        catalog.connection.rollback()
-                        retirement_skipped.append({
-                            'graph_id': rgid,
-                            'label': graph['label'],
-                            'reason': 'concurrent_member_added',
-                            'remaining_roots': remaining_live,
-                        })
-                        continue
+                    retire_iso = _next_created_at(fresh_created_at)
                     fresh_prof.update(disabled=True, exclusion_reason='no accepted non-excluded folders')
                     cur = catalog.connection.execute(
-                        'UPDATE graphs SET profile_json=? WHERE graph_id=? AND snapshot_id IS ? AND profile_json=?',
-                        (canonical(fresh_prof), rgid, fresh_sid, fresh_pjson),
+                        'UPDATE graphs SET profile_json=?, created_at=? WHERE graph_id=? AND snapshot_id IS ? AND profile_json=? AND created_at IS ?',
+                        (canonical(fresh_prof), retire_iso, rgid, fresh_sid, fresh_pjson, fresh_created_at),
                     )
                     if cur.rowcount != 1:
                         raise ValueError('GROUP_STALE_CONFLICT: retirement baseline changed concurrently')
