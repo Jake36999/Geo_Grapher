@@ -316,10 +316,15 @@ class GraphRouter:
         elif operation.startswith('paper_') and operation[6:] in PAPER_OPERATIONS:
             if not graph['paper_database']:raise ValueError('This graph has no attached paper corpus')
             from pipeline import mcp_doc_graph as paper
-            from pipeline.query_context import DATABASE_SCOPE
-            token=DATABASE_SCOPE.set(Path(graph['paper_database']))
-            try:result=paper._TOOLS[operation[6:]](**request)
-            finally:DATABASE_SCOPE.reset(token)
+            from pipeline.query_context import CONNECTION_SCOPE
+            from .library_papers import open_paper_snapshot
+            inner=dict(request)
+            snap_id=inner.pop('snapshot_id',None)
+            pub_ver=inner.pop('publication_version',None)
+            with open_paper_snapshot(self.catalog,graph_id,snapshot_id=snap_id,publication_version=pub_ver) as conn:
+                token=CONNECTION_SCOPE.set(conn)
+                try:result=paper._TOOLS[operation[6:]](**inner)
+                finally:CONNECTION_SCOPE.reset(token)
             _add_citation_handles(result,label)
             if third_party(graph):
                 def mark(value):

@@ -101,10 +101,44 @@ CREATE TABLE IF NOT EXISTS paper_generations(
  graph_id TEXT NOT NULL,paper_database TEXT NOT NULL,snapshot_id TEXT,published_at TEXT NOT NULL,
  PRIMARY KEY(graph_id,paper_database)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS paper_heads(
+ graph_id TEXT PRIMARY KEY REFERENCES graphs(graph_id) ON DELETE CASCADE,
+ paper_database TEXT NOT NULL,
+ publication_version INTEGER NOT NULL,
+ paper_snapshot_id TEXT NOT NULL,
+ corpus_revision TEXT NOT NULL,
+ updated_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS paper_publications(
+ graph_id TEXT NOT NULL,
+ publication_version INTEGER NOT NULL,
+ paper_snapshot_id TEXT NOT NULL,
+ paper_database TEXT NOT NULL,
+ corpus_revision TEXT NOT NULL,
+ code_snapshot_id TEXT,
+ doc_id INTEGER NOT NULL,
+ file_path TEXT NOT NULL,
+ artifact_sha256 TEXT NOT NULL,
+ published_at TEXT NOT NULL,
+ PRIMARY KEY(graph_id,publication_version),
+ UNIQUE(graph_id,paper_snapshot_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS paper_publish_tickets(
+ ticket_id TEXT PRIMARY KEY,
+ graph_id TEXT NOT NULL,
+ paper_database TEXT NOT NULL,
+ expected_version INTEGER NOT NULL,
+ target_version INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('pending','committed','aborted')),
+ pid INTEGER,
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ detail_json TEXT NOT NULL CHECK(json_valid(detail_json))
+) STRICT;
 '''
 
 
-CATALOG_TABLES=frozenset({'graphs','overlap_decisions','bridges','merge_receipts','bridge_bindings','bridge_proposals','artifact_justifications','artifact_states','revision_ledger','publication_tickets','entity_identity_map','pinned_snapshots','paper_import_staging','paper_generations'})
+CATALOG_TABLES=frozenset({'graphs','overlap_decisions','bridges','merge_receipts','bridge_bindings','bridge_proposals','artifact_justifications','artifact_states','revision_ledger','publication_tickets','entity_identity_map','pinned_snapshots','paper_import_staging','paper_generations','paper_heads','paper_publications','paper_publish_tickets'})
 
 
 class CollisionReview(ValueError):
@@ -765,9 +799,78 @@ class GraphCatalog:
                 (graph_id, str(Path(paper_database).resolve()), snapshot_id, now),
             )
 
+    def paper_head(self, graph_id: str) -> dict | None:
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT * FROM paper_heads WHERE graph_id=?",
+                (graph_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def paper_publications(self, graph_id: str) -> list[dict]:
+        with self.lock:
+            return [
+                dict(r) for r in self.connection.execute(
+                    "SELECT * FROM paper_publications WHERE graph_id=? ORDER BY publication_version DESC",
+                    (graph_id,),
+                ).fetchall()
+            ]
+
+    def open_paper_publish_ticket(
+        self,
+        ticket_id: str,
+        graph_id: str,
+        paper_database: str | Path,
+        expected_version: int,
+        target_version: int,
+        *,
+        detail: dict | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO paper_publish_tickets("
+                "ticket_id,graph_id,paper_database,expected_version,target_version,status,pid,created_at,updated_at,detail_json"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ticket_id,
+                    graph_id,
+                    str(Path(paper_database).resolve()),
+                    int(expected_version),
+                    int(target_version),
+                    'pending',
+                    os.getpid(),
+                    now,
+                    now,
+                    canonical(detail or {}),
+                ),
+            )
+
+    def complete_paper_publish_ticket(
+        self,
+        ticket_id: str,
+        status: str = 'committed',
+        *,
+        detail: dict | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock, self.connection:
+            row = self.connection.execute(
+                "SELECT detail_json FROM paper_publish_tickets WHERE ticket_id=?",
+                (ticket_id,),
+            ).fetchone()
+            merged = json.loads(row['detail_json'] or '{}') if row else {}
+            if detail:
+                merged.update(detail)
+            self.connection.execute(
+                "UPDATE paper_publish_tickets SET status=?, updated_at=?, detail_json=? WHERE ticket_id=?",
+                (status, now, canonical(merged), ticket_id),
+            )
+
     def reconcile_paper_staging(self, graph_id: str | None = None) -> list[str]:
-        """Remove ONLY dead-PID staging candidate DBs that are neither active nor published generations."""
+        """Reconcile dead-PID paper staging and publish tickets; roll back uncommitted paper versions."""
         cleaned = []
+        now = datetime.now(timezone.utc).isoformat()
         with self.lock, self.connection:
             active_dbs = {str(Path(r['paper_database']).resolve()) for r in self.graphs() if r.get('paper_database')}
             published_dbs = {str(Path(r[0]).resolve()) for r in self.connection.execute("SELECT paper_database FROM paper_generations")}
@@ -788,6 +891,39 @@ class GraphCatalog:
                             target.unlink(missing_ok=True)
                     cleaned.append(cand_str)
                 self.connection.execute("DELETE FROM paper_import_staging WHERE candidate_path=?", (row['candidate_path'],))
+
+            tsql = "SELECT ticket_id, graph_id, paper_database, expected_version, target_version, pid, detail_json FROM paper_publish_tickets WHERE status='pending'"
+            tparams = ()
+            if graph_id is not None:
+                tsql += " AND graph_id=?"
+                tparams = (graph_id,)
+            for trow in self.connection.execute(tsql, tparams).fetchall():
+                if _pid_alive(trow['pid']):
+                    continue
+                head = self.connection.execute(
+                    "SELECT publication_version FROM paper_heads WHERE graph_id=?",
+                    (trow['graph_id'],),
+                ).fetchone()
+                head_ver = int(head[0]) if head else 0
+                ticket_db = Path(trow['paper_database']).resolve()
+                ticket_db_str = str(ticket_db)
+                if ticket_db.is_file():
+                    if ticket_db_str not in active_dbs and ticket_db_str not in published_dbs and head_ver == 0:
+                        for suffix in ('', '-wal', '-shm'):
+                            target = ticket_db.with_name(ticket_db.name + suffix)
+                            if target.exists():
+                                target.unlink(missing_ok=True)
+                        cleaned.append(ticket_db_str)
+                    else:
+                        from .library_papers import rollback_paper_db_to_version
+                        rollback_paper_db_to_version(ticket_db, head_ver)
+                detail = json.loads(trow['detail_json'] or '{}')
+                detail['interrupted_pid'] = trow['pid']
+                detail['reconciled_at'] = now
+                self.connection.execute(
+                    "UPDATE paper_publish_tickets SET status='aborted', updated_at=?, detail_json=? WHERE ticket_id=?",
+                    (now, canonical(detail), trow['ticket_id']),
+                )
         return cleaned
 
     def bridges(self,graph_ids):

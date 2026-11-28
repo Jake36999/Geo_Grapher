@@ -442,20 +442,34 @@ def test_row8_and_11_paper_cas_retry_preserves_both_concurrent_imports_and_doubl
             titles = {r[0] for r in conn.execute("SELECT title FROM documents").fetchall()}
         assert {"Paper Alpha", "Paper Beta"}.issubset(titles)
 
-        # Row 11: both generations survive and default prune is disabled
+        # Row 11: both publication snapshots survive in the single active DB and default prune is disabled
         gid = cat.graphs()[0]["graph_id"]
         assert prune_paper_generations(cat, gid)["disabled"] is True
-        with cat.lock:
-            gens = cat.connection.execute("SELECT paper_database FROM paper_generations WHERE graph_id=?", (gid,)).fetchall()
-        assert len(gens) >= 2 and all(Path(r[0]).is_file() for r in gens)
+        pubs = cat.paper_publications(gid)
+        assert len(pubs) >= 2
+        assert Path(cat.graph(gid)["paper_database"]).is_file()
 
-        # Explicit Row 5 opt-in prune in disposable store keeps active & rollback and prunes older
+        # Explicit Row 5 opt-in prune in disposable store keeps active & rollback and prunes older legacy generations
         art_c, sha_c = _make_paper_artifact(lib, root, "c.pdf", "Paper Gamma", "Gamma claim text")
         res_c = publish_paper(cat, {"library": str(lib), "graph_label": "papers", "artifact": str(art_c), "artifact_sha256": sha_c})
         assert res_c["documents"] == 3
+        legacy_older = active_db.parent / "papers-native-legacy1.sqlite"
+        legacy_rollback = active_db.parent / "papers-native-legacy2.sqlite"
+        legacy_older.write_bytes(b"old-gen-1")
+        legacy_rollback.write_bytes(b"old-gen-2")
+        with cat.lock, cat.connection:
+            cat.connection.execute(
+                "INSERT OR IGNORE INTO paper_generations(graph_id,paper_database,snapshot_id,published_at) VALUES(?,?,?,?)",
+                (gid, str(legacy_older.resolve()), None, "2020-01-01T00:00:00+00:00"),
+            )
+            cat.connection.execute(
+                "INSERT OR IGNORE INTO paper_generations(graph_id,paper_database,snapshot_id,published_at) VALUES(?,?,?,?)",
+                (gid, str(legacy_rollback.resolve()), None, "2021-01-01T00:00:00+00:00"),
+            )
         pruned = prune_paper_generations(cat, gid, keep_last=1, allow_prune=True)
         assert pruned["disabled"] is False and len(pruned["pruned"]) >= 1
         assert Path(cat.graph(gid)["paper_database"]).is_file()
+        assert not legacy_older.exists()
     finally:
         cat.close()
 
@@ -482,14 +496,15 @@ def test_row8_double_cas_conflict_refuses_cleanly(tmp_path):
                 {"library": str(lib), "graph_label": "papers", "artifact": str(art_a), "artifact_sha256": sha_a},
                 _before_cas=bump_cas,
             )
-        # Active paper DB points to c's commit (b + c published, a refused cleanly, zero orphaned candidates)
+        # Active single paper DB points to c's commit (b + c published, a refused cleanly, zero orphaned files)
         active_db = cat.graphs()[0]["paper_database"]
         assert active_db is not None
         with sqlite3.connect(active_db) as conn:
             titles = {r[0] for r in conn.execute("SELECT title FROM documents").fetchall()}
         assert titles == {"Paper Beta", "Paper Gamma"}
-        paper_files = list(Path(active_db).parent.glob("papers-native-*.sqlite"))
-        assert len(paper_files) == 2
+        paper_files = list(Path(active_db).parent.glob("papers*.sqlite"))
+        assert len(paper_files) == 1
+        assert len(cat.paper_publications(gid)) == 2
         with cat.lock:
             staging_rows = cat.connection.execute("SELECT COUNT(*) FROM paper_import_staging WHERE graph_id=?", (gid,)).fetchone()[0]
         assert staging_rows == 0

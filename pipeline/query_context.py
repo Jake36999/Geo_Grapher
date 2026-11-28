@@ -19,6 +19,7 @@ def source_build():
 BUILD_ID = source_build()
 QUERY_CONTEXT = ContextVar('paper_query_context', default=None)
 DATABASE_SCOPE = ContextVar('paper_database_scope', default=None)
+CONNECTION_SCOPE = ContextVar('paper_connection_scope', default=None)
 
 
 class StaleCorpus(ValueError):

@@ -113,8 +113,12 @@ def resolve_ref(catalog, graph_id: str, ref: str, *, snapshot_id: str | None = N
         return out
     if not row["paper_database"]:
         raise ValueError("BRIDGE_ENDPOINT_UNRESOLVED")
-    with _papers(row["paper_database"]) as con:
+    from .library_papers import open_paper_snapshot
+    ctx = open_paper_snapshot(catalog, graph_id, snapshot_id=snapshot_id)
+    with ctx as con:
         out["paper_read_model"] = paper_read_model(con)
+        if snapshot_id is not None:
+            out["snapshot_id"] = snapshot_id
         fingerprint = {}
         if kind == "concept":
             hit = con.execute("SELECT canonical_name FROM read_concepts WHERE id=?", (parts["concept"],)).fetchone()

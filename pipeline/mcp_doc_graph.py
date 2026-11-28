@@ -35,9 +35,9 @@ except ModuleNotFoundError:
 try:from .artifacts import WORK_DIR,authors_list
 except ImportError:from artifacts import WORK_DIR,authors_list
 try:
-    from .query_context import QUERY_CONTEXT,DATABASE_SCOPE,StaleCorpus,ReadModelOutdated,identity,source_build,BUILD_ID,API_VERSION
+    from .query_context import QUERY_CONTEXT,DATABASE_SCOPE,CONNECTION_SCOPE,StaleCorpus,ReadModelOutdated,identity,source_build,BUILD_ID,API_VERSION
 except ImportError:
-    from query_context import QUERY_CONTEXT,DATABASE_SCOPE,StaleCorpus,ReadModelOutdated,identity,source_build,BUILD_ID,API_VERSION
+    from query_context import QUERY_CONTEXT,DATABASE_SCOPE,CONNECTION_SCOPE,StaleCorpus,ReadModelOutdated,identity,source_build,BUILD_ID,API_VERSION
 
 DB_PATH = Path(os.environ.get('GEOGRAPHER_DOC_GRAPH_DB',str(WORK_DIR/'doc_graph.db')))
 
@@ -117,12 +117,19 @@ def _provenance(conn,doc_id):
 
 @contextmanager
 def _conn(expected_revision=None,allow_legacy=False):
-    database=DATABASE_SCOPE.get() or DB_PATH
-    if not database.is_file():raise FileNotFoundError(f'Paper corpus database not found: {database}')
-    conn = sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)
-    conn.row_factory = sqlite3.Row
+    scoped=CONNECTION_SCOPE.get()
+    if scoped is not None:
+        conn=scoped
+        close_on_exit=False
+    else:
+        database=DATABASE_SCOPE.get() or DB_PATH
+        if not database.is_file():raise FileNotFoundError(f'Paper corpus database not found: {database}')
+        conn = sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)
+        conn.row_factory = sqlite3.Row
+        close_on_exit=True
     try:
-        conn.execute('BEGIN')
+        if not conn.in_transaction:
+            conn.execute('BEGIN')
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='read_documents'").fetchone():
             raise ValueError('Corpus read models missing; run python -m pipeline.maintain refresh first')
         revision=conn.execute("SELECT value FROM corpus_metadata WHERE key='revision'").fetchone()[0]
@@ -139,7 +146,9 @@ def _conn(expected_revision=None,allow_legacy=False):
             raise ReadModelOutdated(f'The corpus read model is {model[0] if model else "missing"}; this server needs {READ_MODEL_VERSION}. '
                 'Run python -m pipeline.maintain refresh --backup NEW_BACKUP_PATH before using these query tools')
         yield conn
-    finally:conn.close()
+    finally:
+        if close_on_exit:conn.close()
+        elif conn.in_transaction:conn.rollback()
 
 
 def _model_number(version):

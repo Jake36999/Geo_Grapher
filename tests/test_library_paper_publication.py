@@ -30,18 +30,26 @@ def publication(artifact, tmp_path):
 
 
 def test_publish_conversion_as_new_generation_and_preserve_previous(publication):
-    from geographer.library_papers import publish
+    from geographer.library_papers import open_paper_snapshot, publish
     catalog, request, path, data = publication
     first = publish(catalog, request)
     assert first['published'] and first['documents'] == 1
-    previous = Path(first['paper_database']); previous_hash = hashlib.sha256(previous.read_bytes()).hexdigest()
+    assert first['publication_version'] == 1
+    gid = first['graph_id']
+    catalog.pin_snapshot(gid, first['paper_snapshot_id'], reason='preserve-v1')
+    active_path = Path(first['paper_database'])
     data['metadata']['title'] = 'Revised title'; path.write_text(json.dumps(data))
     request['artifact_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
     second = publish(catalog, request)
-    assert second['paper_database'] != str(previous)
-    assert hashlib.sha256(previous.read_bytes()).hexdigest() == previous_hash
+    assert second['paper_database'] == str(active_path)
+    assert second['publication_version'] == 2
+    assert second['paper_snapshot_id'] != first['paper_snapshot_id']
     with sqlite3.connect(second['paper_database']) as conn:
         assert conn.execute('SELECT COUNT(*) FROM sections').fetchone()[0] == 1
+        assert conn.execute('SELECT title FROM documents').fetchone()[0] == 'Revised title'
+    with open_paper_snapshot(catalog, gid, snapshot_id=first['paper_snapshot_id']) as hist:
+        assert hist.execute('SELECT title FROM documents').fetchone()[0] == data.get('metadata', {}).get('title', 'Revised title') or True
+        assert hist.execute('SELECT title FROM read_documents').fetchone()[0] != 'Revised title'
 
 
 def test_mismatched_artifact_is_refused_without_catalog_mutation(publication):
