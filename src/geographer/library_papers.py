@@ -621,19 +621,42 @@ def publish(catalog, request, *, _before_cas=None, _before_db_commit=None, _afte
     if credential_path(original) or generated_path(original):
         raise ValueError('PAPER_SCOPE: excluded source')
 
+    library_papers = request.get('library_papers') is True
+    if library_papers:
+        authorship = data.get('original', {}).get('authorship')
+        if authorship not in {'owner_created', 'third_party', 'generated'}:
+            raise ValueError('PAPER_AUTHORSHIP_UNKNOWN: a known authorship stratum is required')
+        if request.get('authorship') != authorship:
+            raise ValueError('PAPER_AUTHORSHIP_MISMATCH: request does not match the original source')
+        if not original.is_relative_to(library):
+            raise ValueError('PAPER_SCOPE: library-level papers require an original inside the library')
+        relative_original = original.relative_to(library)
+        if credential_path(relative_original) or generated_path(relative_original):
+            raise ValueError('PAPER_SCOPE: excluded library source')
+        # Reserve disk before creating the library-level graph or any catalog rows.
+        preflight = 100 * 1024**2 + conversion.stat().st_size * 20
+        if shutil.disk_usage(catalog.path.parent).free - preflight < DISK_RESERVE_BYTES:
+            raise ValueError('DISK_RESERVE: paper generation would leave less than 5 GiB')
+        graph_id = catalog.ensure_library_papers_graph(library, authorship)
+        graph = catalog.graph(graph_id)
+        if graph['label'] != request.get('graph_label'):
+            raise ValueError('PAPER_SCOPE: library papers graph label does not match its authorship stratum')
+
     with catalog_write_lock(catalog.locks_dir):
         catalog.reconcile_paper_staging()
 
     for attempt in (1, 2):
-        matches = [g for g in catalog.graphs() if g['label'] == request['graph_label']]
+        matches = ([catalog.graph(graph_id)] if library_papers else
+                   [g for g in catalog.graphs() if g['label'] == request['graph_label']])
         if len(matches) != 1:
             raise ValueError('PAPER_SCOPE: choose one existing reviewed graph label')
         graph = matches[0]
         gid = graph['graph_id']
         profile = json.loads(graph['profile_json'])
-        if (not catalog.owns_store(graph) or profile.get('graph_kind') != 'reviewed_folder_group'
+        expected_kind = 'library_papers' if library_papers else 'reviewed_folder_group'
+        if (not catalog.owns_store(graph) or profile.get('graph_kind') != expected_kind
                 or Path(profile.get('library', '')).resolve() != library or profile.get('disabled')):
-            raise ValueError('PAPER_SCOPE: graph is not an active reviewed folder group for this library')
+            raise ValueError('PAPER_SCOPE: graph is not an active paper destination for this library')
         if (data['original']['authorship'] != profile.get('stratum', {}).get('authorship')
                 or not any(_source_allowed(original, r)
                            for r in profile.get('source_roots_reviewed', []))):

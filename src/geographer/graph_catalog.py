@@ -230,6 +230,62 @@ class GraphCatalog:
             self.connection.execute('INSERT INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?)',(gid,'store:'+os.path.normcase(str(path)),str(path),', '.join(owners),str(path),sid[0],profile,datetime.now(timezone.utc).isoformat()))
             return gid
 
+    def ensure_library_papers_graph(self, library, authorship):
+        """Create an empty code namespace with a paper corpus for one library stratum.
+
+        The empty snapshot is deliberate: this graph indexes no library code. It exists to give
+        the library's papers an independently owned, queryable corpus without borrowing a
+        reviewed folder group's code or mixing authorship strata.
+        """
+        library = Path(library).resolve()
+        if not library.is_dir():
+            raise ValueError('PAPER_SCOPE: library root must be an existing directory')
+        if authorship not in {'owner_created', 'third_party', 'generated'}:
+            raise ValueError('PAPER_AUTHORSHIP_UNKNOWN: a known authorship stratum is required')
+        norm = os.path.normcase(str(library))
+        gid = 'g_' + digest('library-papers-v1', norm, authorship)[:24]
+        label = f'{library.name}-papers-{authorship}'
+        root_key = 'library-papers:' + norm + ':' + authorship
+        database = (self.path.parent / 'graphs' / gid / 'code.sqlite').resolve()
+        profile = dict(
+            graph_kind='library_papers', owner_repo_ids=[gid], library=str(library),
+            source_roots_reviewed=[dict(root=str(library), include_globs=['*'], exclude_globs=[])],
+            stratum=dict(role=authorship, trust_tier='silver', modality='paper', authorship=authorship),
+        )
+        existing = self.connection.execute('SELECT * FROM graphs WHERE graph_id=?', (gid,)).fetchone()
+        if existing:
+            row = dict(existing)
+            if (row['root_key'] != root_key or Path(row['root_path']).resolve() != library
+                    or row['profile_json'] != canonical(profile)):
+                raise ValueError('PAPER_SCOPE: library papers graph identity conflicts with existing graph')
+            return gid
+        from .locks import catalog_write_lock
+        with catalog_write_lock(self.locks_dir), self.lock:
+            existing = self.connection.execute('SELECT * FROM graphs WHERE graph_id=?', (gid,)).fetchone()
+            if existing:
+                row = dict(existing)
+                if row['root_key'] != root_key or Path(row['root_path']).resolve() != library:
+                    raise ValueError('PAPER_SCOPE: library papers graph identity conflicts with existing graph')
+                return gid
+            database.parent.mkdir(parents=True, exist_ok=True)
+            repository = Repository(gid, 'library-papers-empty-v1', {}, source_roots=())
+            try:
+                with SnapshotStore(database) as store:
+                    report = ingest(store, [repository], stage=1)
+                with self.connection:
+                    self.connection.execute('INSERT INTO graphs VALUES(?,?,?,?,?,NULL,?,?,?)',
+                        (gid, root_key, str(library), label, str(database), report['snapshot_id'],
+                         canonical(profile), datetime.now(timezone.utc).isoformat()))
+            except BaseException:
+                for suffix in ('', '-wal', '-shm'):
+                    database.with_name(database.name + suffix).unlink(missing_ok=True)
+                try:
+                    database.parent.rmdir()
+                except OSError:
+                    pass
+                raise
+        return gid
+
     def owns_store(self,row):
         """True only for a store under <catalog_dir>/graphs/<graph_id>/; anything else is registered."""
         try:return Path(row['code_database']).resolve().is_relative_to((self.path.parent/'graphs'/row['graph_id']).resolve())
