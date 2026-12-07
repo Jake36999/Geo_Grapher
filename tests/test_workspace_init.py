@@ -149,3 +149,49 @@ def test_partition_globs_are_relative_to_their_own_root(tree):
     (tree / "legacy" / "build").mkdir(); (tree / "legacy" / "build" / "gen.py").write_text("x=1\n", encoding="utf-8")
     legacy = keyed(scan(tree))["legacy"]
     assert legacy["exclude_globs"] == ["build", "build/*"]
+
+
+def test_homogeneous_nested_papers_and_third_party_roll_up_bottom_up(tmp_path):
+    root = tmp_path / "rollup"
+    for rel, content in {
+        "papers/2024/a.pdf": "%PDF-1.4\n",
+        "papers/2025/sub/b.pdf": "%PDF-1.4\n",
+        "third_party/lib_a/LICENSE": "MIT\n",
+        "third_party/lib_a/a.py": "x=1\n",
+        "third_party/lib_b/LICENSE": "MIT\n",
+        "third_party/lib_b/b.py": "y=2\n",
+        "design/guide.md": "# Own Guide\n",
+        "design/refs/p1.pdf": "%PDF-1.4\n",
+        "design/refs/p2.pdf": "%PDF-1.4\n",
+    }.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    parts = keyed(scan(root))
+    assert "papers" in parts
+    assert parts["papers"]["subtrees"] == ["papers"]
+    assert parts["papers"]["role"] == "research_docs"
+    assert parts["papers"]["file_counts"] == {".pdf": 2}
+    assert not any(k.startswith("papers__") for k in parts)
+
+    assert "third_party" in parts
+    assert parts["third_party"]["subtrees"] == ["third_party"]
+    assert parts["third_party"]["role"] == "third_party"
+    assert not any(k.startswith("third_party__") for k in parts)
+
+    # Mixed parent with direct own-file keeps its own file in residual while refs stay distinct.
+    assert "design" not in parts
+    assert "design__refs" in parts
+    assert parts["residual"]["file_counts"].get(".md") == 1
+
+
+def test_apply_enforces_disk_reserve(tree, tmp_path, monkeypatch):
+    import geographer.workspace_init as wi
+    from collections import namedtuple
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    catalog = GraphCatalog(tmp_path / "c.sqlite")
+    plan = scan(tree)
+    monkeypatch.setattr(wi.shutil, "disk_usage", lambda _p: Usage(10**11, 9**11, wi.DISK_RESERVE_BYTES - 1))
+    with pytest.raises(ValueError, match="^DISK_RESERVE"):
+        apply(catalog, plan, approved_keys={"docs"})

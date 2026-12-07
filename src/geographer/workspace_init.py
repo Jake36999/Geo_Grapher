@@ -2,8 +2,11 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
+
+DISK_RESERVE_BYTES = 5 * 1024 * 1024 * 1024
 
 from geographer import source
 from geographer.model import digest
@@ -92,6 +95,8 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
     
     # Track which directories start partitions
     partition_roots = {}
+    dir_direct_files: dict[str, int] = {}
+    dir_children: dict[str, list[str]] = {}
     
     # Role mapping
     role_map = {
@@ -206,6 +211,8 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
             if suffix in {'.blend', '.blend1', '.blend2', '.log', '.bak', '.exe', '.dll', '.so', '.bin'}:
                 excluded.append({'rel': fpath.relative_to(root).as_posix(), 'reason': 'binary, backup or log'})
                 continue
+            if dir_rel:
+                dir_direct_files[dir_rel] = dir_direct_files.get(dir_rel, 0) + 1
             
             # Count unsupported files
             if suffix not in source.SUPPORTED and suffix not in {".pdf", ".tex", ".bib"}:
@@ -296,9 +303,55 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
                     pass
 
             if skip:
-                excluded.append({"rel": drel, "reason": reason})
+                excluded.append({"rel": dir_rel, "reason": reason})
                 pruned_dirs.append(dname)
                 dirnames.remove(dname)
+
+        if dir_rel:
+            dir_children[dir_rel] = [(Path(dir_rel) / d).as_posix() for d in dirnames]
+
+    # Bottom-up homogeneous subtree roll-up: collapse folders with 0 direct files whose
+    # active non-empty children all belong to the exact same non-residual partition role.
+    excluded_rels = {e["rel"] for e in excluded}
+    non_empty_dirs: set[str] = {d for d, count in dir_direct_files.items() if count > 0} | (
+        set(partition_roots.keys()) - {"residual"}
+    )
+    for d in sorted(dir_children, key=lambda rel: (-rel.count("/"), rel)):
+        active_children = [
+            c for c in dir_children[d]
+            if c not in excluded_rels and c in non_empty_dirs
+        ]
+        if active_children:
+            non_empty_dirs.add(d)
+        if d in partition_roots or dir_direct_files.get(d, 0) > 0 or not active_children:
+            continue
+        if not all(c in partition_roots for c in active_children):
+            continue
+        child_roles = {partition_roots[c]["role"] for c in active_children}
+        if len(child_roles) != 1:
+            continue
+        common_role = next(iter(child_roles))
+        if common_role == "current":
+            continue
+        merged_counts: dict[str, int] = {}
+        merged_bytes = 0
+        merged_licence = 0
+        for c in active_children:
+            cp = partition_roots.pop(c)
+            merged_bytes += int(cp.get("bytes") or 0)
+            merged_licence += int(cp.get("licence_files") or 0)
+            for s, cnt in (cp.get("file_counts") or {}).items():
+                merged_counts[s] = merged_counts.get(s, 0) + cnt
+        partition_roots[d] = {
+            "key": d.replace("/", "__"),
+            "subtrees": [d],
+            "role": common_role,
+            "suggestion_reasons": [f"homogeneous subtree roll-up ({len(active_children)} subfolders -> {common_role})"],
+            "licence_files": merged_licence,
+            "file_counts": merged_counts,
+            "bytes": merged_bytes,
+            "exclude_globs": [],
+        }
 
     # Convert partition_roots to final partitions format
     partitions = {}
@@ -481,6 +534,10 @@ def apply(catalog, plan: dict, *, approved_keys: set[str], inventory=None, role_
             label,
             exclude_globs=tuple(partition["exclude_globs"])
         )
+        raw_bytes = sum(len(b) for b in repo.files.values())
+        peak_estimated = 100 * 1024 * 1024 + 20 * raw_bytes
+        if shutil.disk_usage(catalog.path.parent).free - peak_estimated < DISK_RESERVE_BYTES:
+            raise ValueError("DISK_RESERVE: estimated peak write would leave less than 5 GiB")
         report = catalog.import_project(part_root, repo, label=label, decision="keep_separate")
         stratum = partition["stratum"]
         if key in overrides:
