@@ -195,3 +195,47 @@ def test_apply_enforces_disk_reserve(tree, tmp_path, monkeypatch):
     monkeypatch.setattr(wi.shutil, "disk_usage", lambda _p: Usage(10**11, 9**11, wi.DISK_RESERVE_BYTES - 1))
     with pytest.raises(ValueError, match="^DISK_RESERVE"):
         apply(catalog, plan, approved_keys={"docs"})
+
+
+def test_root_hygiene_never_emits_wildcard_and_design_theory_conflict_escalates(tmp_path):
+    root = tmp_path / "techno"
+    for rel, content in {
+        "Design Theory/Raw reading list suggestion printout.md": "# Reading list ideas\n",
+        "Design Theory/academic research papers/p1.pdf": "%PDF-1.4\n",
+        "Design Theory/academic research papers/p2.pdf": "%PDF-1.4\n",
+        "Design Theory/Reading List/p3.pdf": "%PDF-1.4\n",
+        "archive/old_notes.txt": "legacy dump\n",
+        "node_modules/pkg/index.js": "module.exports = 1;\n",
+        "output/phase67-gates/fake_bundle_01.py": "# build output\n",
+    }.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    plan = scan(root)
+    excluded_rels = {e["rel"] for e in plan["excluded"]}
+    assert "" not in excluded_rels
+    assert {"node_modules", "output"} <= excluded_rels
+
+    parts = keyed(plan)
+    residual_globs = set(parts["residual"]["exclude_globs"])
+    assert "" not in residual_globs
+    assert "/*" not in residual_globs
+    assert {"node_modules", "node_modules/*", "output", "output/*", "Design Theory", "Design Theory/*"} <= residual_globs
+
+    # Design Theory escalates as 1 conflicting parent card with 0 child cards emitted.
+    assert "Design Theory" in parts
+    assert not any(k.startswith("Design Theory__") for k in parts)
+    dt = parts["Design Theory"]
+    assert dt["conflict"] is True
+    assert dt["ambiguous"] is True
+    assert dt["auto_classified_children"] == [
+        "Design Theory/Reading List",
+        "Design Theory/academic research papers",
+    ]
+    assert dt["suggestion"]["conflict"] is True
+    assert dt["suggestion"]["auto_classified_children"] == dt["auto_classified_children"]
+    assert dt["file_counts"] == {".md": 1, ".pdf": 3}
+
+    # archive without README flags ambiguous=True.
+    assert parts["archive"]["ambiguous"] is True

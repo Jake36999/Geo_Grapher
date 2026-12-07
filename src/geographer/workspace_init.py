@@ -96,6 +96,8 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
     # Track which directories start partitions
     partition_roots = {}
     dir_direct_files: dict[str, int] = {}
+    dir_direct_counts: dict[str, dict[str, int]] = {}
+    dir_direct_bytes: dict[str, int] = {}
     dir_children: dict[str, list[str]] = {}
     
     # Role mapping
@@ -181,15 +183,23 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
         if role != "current" and not parent_partition_started:
             # This directory starts its own partition
             partition_key = dir_rel.replace("/", "__") if dir_rel else ""
+            has_readme = any(name.lower().startswith("readme") for name in filenames)
+            is_ambiguous = role == "legacy" and not has_readme
+            part_reasons = list(reasons or [f'folder-name signal: {role}'])
+            if is_ambiguous and "no README" not in " ".join(part_reasons):
+                part_reasons.append("legacy folder lacks README; review relevance")
             partition_roots[dir_rel] = {
                 "key": partition_key,
                 "subtrees": [dir_rel],
                 "role": role,
-                "suggestion_reasons": reasons or [f'folder-name signal: {role}'],
+                "suggestion_reasons": part_reasons,
                 "licence_files": 0,
                 "file_counts": {},
                 "bytes": 0,
                 "exclude_globs": [],
+                "conflict": False,
+                "ambiguous": is_ambiguous,
+                "auto_classified_children": [],
             }
         elif parent_partition_started:
             # Find which ancestor started the partition
@@ -213,6 +223,15 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
                 continue
             if dir_rel:
                 dir_direct_files[dir_rel] = dir_direct_files.get(dir_rel, 0) + 1
+                if suffix:
+                    counts_for_dir = dir_direct_counts.setdefault(dir_rel, {})
+                    counts_for_dir[suffix] = counts_for_dir.get(suffix, 0) + 1
+                    try:
+                        dir_direct_bytes[dir_rel] = dir_direct_bytes.get(dir_rel, 0) + int(
+                            metadata[fpath.relative_to(root).as_posix()][0]
+                        )
+                    except (KeyError, OSError, TypeError, ValueError):
+                        pass
             
             # Count unsupported files
             if suffix not in source.SUPPORTED and suffix not in {".pdf", ".tex", ".bib"}:
@@ -303,7 +322,7 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
                     pass
 
             if skip:
-                excluded.append({"rel": dir_rel, "reason": reason})
+                excluded.append({"rel": drel, "reason": reason})
                 pruned_dirs.append(dname)
                 dirnames.remove(dname)
 
@@ -323,7 +342,7 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
         ]
         if active_children:
             non_empty_dirs.add(d)
-        if d in partition_roots or dir_direct_files.get(d, 0) > 0 or not active_children:
+        if d in partition_roots or not active_children:
             continue
         if not all(c in partition_roots for c in active_children):
             continue
@@ -332,6 +351,9 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
             continue
         common_role = next(iter(child_roles))
         if common_role == "current":
+            continue
+        has_direct = dir_direct_files.get(d, 0) > 0
+        if has_direct and common_role not in ("research_docs", "data", "transcripts"):
             continue
         merged_counts: dict[str, int] = {}
         merged_bytes = 0
@@ -342,15 +364,41 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
             merged_licence += int(cp.get("licence_files") or 0)
             for s, cnt in (cp.get("file_counts") or {}).items():
                 merged_counts[s] = merged_counts.get(s, 0) + cnt
+        if has_direct:
+            direct_counts = dir_direct_counts.get(d, {})
+            direct_bytes = int(dir_direct_bytes.get(d, 0) or 0)
+            merged_bytes += direct_bytes
+            for s, cnt in direct_counts.items():
+                merged_counts[s] = merged_counts.get(s, 0) + cnt
+            residual = partition_roots.get("residual")
+            if residual is not None:
+                residual["bytes"] = max(0, int(residual.get("bytes") or 0) - direct_bytes)
+                res_counts = residual.get("file_counts") or {}
+                for s, cnt in direct_counts.items():
+                    rem = int(res_counts.get(s, 0)) - cnt
+                    if rem > 0:
+                        res_counts[s] = rem
+                    else:
+                        res_counts.pop(s, None)
+            reasons_list = [
+                f"mixed-parent conflict: direct files conflict with {len(active_children)} auto-classified {common_role} subfolder(s)"
+            ]
+        else:
+            reasons_list = [
+                f"homogeneous subtree roll-up ({len(active_children)} subfolders -> {common_role})"
+            ]
         partition_roots[d] = {
             "key": d.replace("/", "__"),
             "subtrees": [d],
             "role": common_role,
-            "suggestion_reasons": [f"homogeneous subtree roll-up ({len(active_children)} subfolders -> {common_role})"],
+            "suggestion_reasons": reasons_list,
             "licence_files": merged_licence,
             "file_counts": merged_counts,
             "bytes": merged_bytes,
             "exclude_globs": [],
+            "conflict": bool(has_direct),
+            "ambiguous": bool(has_direct),
+            "auto_classified_children": sorted(active_children) if has_direct else [],
         }
 
     # Convert partition_roots to final partitions format
@@ -373,8 +421,11 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
     # First, collect all excluded directories and other partitions
     all_exclusions = []
     for excl in excluded:
-        all_exclusions.append(excl["rel"])
-        all_exclusions.append(excl["rel"] + "/*")
+        rel = str(excl.get("rel") or "").strip("/")
+        if not rel:
+            continue
+        all_exclusions.append(rel)
+        all_exclusions.append(rel + "/*")
     
     # Add other partition subtrees to residual exclusions
     for key, part in partitions.items():
@@ -445,7 +496,10 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
             reasons = reasons + ['no licence file found; ingested and copied as usual, cited and not published as our own work']
         part['suggestion'] = dict(purpose=purposes[role], reasons=reasons, accepted=False,
                                   publication='reference' if role in REFERENCE_ROLES else 'own', licence=licence,
-                                  licence_files=licence_files)
+                                  licence_files=licence_files,
+                                  conflict=bool(part.get('conflict', False)),
+                                  ambiguous=bool(part.get('ambiguous', False)),
+                                  auto_classified_children=list(part.get('auto_classified_children') or []))
 
     # Finalize partitions list
     partitions_list = sorted(partitions.values(), key=lambda x: x["key"])
