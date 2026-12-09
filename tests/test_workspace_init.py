@@ -239,3 +239,22 @@ def test_root_hygiene_never_emits_wildcard_and_design_theory_conflict_escalates(
 
     # archive without README flags ambiguous=True.
     assert parts["archive"]["ambiguous"] is True
+
+
+def test_a_root_that_is_itself_a_partition_gets_sane_globs(tmp_path):
+    """Slice finding #1 edge (V3 closeout 2026-12-09): when the scanned root's own name is a
+    role signal (an 'archive' folder), the root starts a partition with subtree ''. No glob
+    may be '' or '/*', and hygiene exclusions must still apply inside that partition."""
+    root = tmp_path / "archive"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "main.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "node_modules" / "dep").mkdir(parents=True)
+    (root / "node_modules" / "dep" / "index.js").write_text("1\n", encoding="utf-8")
+    plan = scan(root)
+    for part in plan["partitions"]:
+        assert "" not in part["exclude_globs"] and "/*" not in part["exclude_globs"], part
+    assert all(p["subtrees"] != [""] for p in plan["partitions"])      # the root is the residual
+    residual = keyed(plan)["residual"]
+    assert residual["role"] == "legacy" and "node_modules" in residual["exclude_globs"]
+    assert residual["file_counts"] == {".py": 2}

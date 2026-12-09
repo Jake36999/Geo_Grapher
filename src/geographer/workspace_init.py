@@ -95,6 +95,7 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
     
     # Track which directories start partitions
     partition_roots = {}
+    root_role, root_reasons = None, []          # the scanned root's own folder-name signal
     dir_direct_files: dict[str, int] = {}
     dir_direct_counts: dict[str, dict[str, int]] = {}
     dir_direct_bytes: dict[str, int] = {}
@@ -180,7 +181,12 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
                 break
 
         partition_key = None
-        if role != "current" and not parent_partition_started:
+        if not dir_rel and role != "current":
+            # The scanned root never starts a partition of its own (subtree '' gave the
+            # residual the globs '' and '/*' and split nothing - V3 closeout 2026-12-09); its
+            # folder-name signal becomes the residual's role instead.
+            root_role, root_reasons = role, list(reasons or [f'folder-name signal: {role}'])
+        elif role != "current" and not parent_partition_started:
             # This directory starts its own partition
             partition_key = dir_rel.replace("/", "__") if dir_rel else ""
             has_readme = any(name.lower().startswith("readme") for name in filenames)
@@ -416,6 +422,9 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
             "bytes": 0,
             "exclude_globs": [],
         }
+    if root_role is not None:
+        partitions["residual"]["role"] = root_role
+        partitions["residual"].setdefault("suggestion_reasons", []).extend(root_reasons)
     
     # Build exclude_globs for each partition
     # First, collect all excluded directories and other partitions
