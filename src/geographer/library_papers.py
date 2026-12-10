@@ -1,6 +1,7 @@
 """Publish native verified conversions into a single active paper database with snapshot history."""
 from __future__ import annotations
 
+from . import __version__
 import contextlib
 from datetime import datetime, timezone
 import hashlib
@@ -942,7 +943,7 @@ def publish(catalog, request, *, _before_cas=None, _before_db_commit=None, _afte
         reason=None,
     ))
     return dict(
-        geographer_version='0.2.0',
+        geographer_version=__version__,
         published=True,
         status=status,
         graph_id=gid,

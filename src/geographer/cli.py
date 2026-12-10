@@ -91,6 +91,7 @@ def main():
     graphs=sub.add_parser('ingest-graphs',help='One independent database/graph per project profile')
     graphs.add_argument('--manifest',type=Path,required=True);graphs.add_argument('--catalog',type=Path,required=True)
     graphs.add_argument('--on-overlap',choices=['keep_separate','child_module']);graphs.add_argument('--report',type=Path)
+    sub.add_parser('contract',help='Print the plugin contract manifest a Librarian Core checks (JSON)')
     graphserver=sub.add_parser('serve-graphs',help='Graph-scoped MCP and display-only multi-graph UI')
     # Environment defaults let an MCP host (e.g. Librarian's curated list, whose
     # args cannot reference variables) configure a pinned launch per person.
@@ -142,6 +143,9 @@ def main():
         merging.add_argument('--label',required=True);merging.add_argument('--report',type=Path)
         if name=='merge-graphs':merging.add_argument('--plan-id',required=True)
     args = parser.parse_args()
+    if args.command=='contract':
+        from .contract import manifest
+        print(json.dumps(manifest(),indent=2,sort_keys=True));return
     if args.command in {'serve','serve-graphs'}:require_pinned_mcp()
     if args.command in {'ingest-graphs','serve-graphs','plan-graph','attach-graph-papers','set-graph-stratum','copy-graph','delete-graph','plan-graph-merge','merge-graphs'}:
         from .graph_catalog import GraphCatalog,CollisionReview

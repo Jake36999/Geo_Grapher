@@ -475,7 +475,10 @@ def create_graph_http(router,host='127.0.0.1',port=8765,ui_origin=None,legacy_ui
         marker='<meta name="geographer-workspace" content="integrated">'+(f'<meta name="geographer-primary-graph" content="{primary_graph_id}">' if primary_graph_id else '')
         return HTMLResponse(html.replace('<head>','<head>'+marker,1))
     async def collection(request):return RedirectResponse((ui_origin or '')+'/'+('?'+request.url.query if request.url.query else ''))
-    app.router.routes.extend([Route('/api/graphs',graphs),Route('/api/graphs/bridges',bridges,methods=['POST']),
+    async def contract(request):
+        from .contract import manifest
+        return JSONResponse(manifest())
+    app.router.routes.extend([Route('/api/contract',contract),Route('/api/graphs',graphs),Route('/api/graphs/bridges',bridges,methods=['POST']),
         Route('/api/graphs/compare',compare,methods=['POST']),Route('/api/graphs/links',link_declare,methods=['POST']),
         Route('/api/graphs/links/{bridge_id}',link_remove,methods=['DELETE']),
         Route('/api/graphs/frame',composition,methods=['POST']),

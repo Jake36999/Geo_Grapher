@@ -12,6 +12,7 @@ from geographer import source
 from geographer.model import digest
 from .credentials import credential_path, refuse_credentials
 from . import folder_inventory
+from . import __version__
 
 # Source files whose code Geo-Grapher extracts (source.SUPPORTED, less prose). A folder is code
 # for a graph only when its graph will hold code: C, Rust or Go is read for its docs alone
@@ -532,7 +533,7 @@ def scan(root, catalog=None, *, inventory=None) -> dict:
         "unsupported_by_suffix": dict(sorted(unsupported_by_suffix.items())),
         "manual_steps": sorted(manual_steps, key=lambda x: x["dir"]),
         "existing_graph_id": existing_graph_id,
-        "geographer_version": "0.2.0",
+        "geographer_version": __version__,
         "shared_survey_fingerprint": inventory['fingerprint'],
         "inventory_fingerprint": digest(inventory['entries']),
         "credential_refusals": {"count": len(credential_refusals), "paths": sorted(credential_refusals)},

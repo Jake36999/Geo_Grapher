@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import uuid
 
+from . import __version__
 from .lineage import sweep
 from .locks import bounded_concurrency_slot, catalog_write_lock, group_write_lock
 from .model import canonical, digest
@@ -675,13 +676,13 @@ def apply_review(
             'no accepted non-excluded folders',
         ))
         return dict(
-            geographer_version='0.2.0', status='not_applicable', graphs=result,
+            geographer_version=__version__, status='not_applicable', graphs=result,
             receipt=na_receipt, membership_transitions=membership_transitions,
             retired_graphs=retired_graphs, retirement_skipped=retirement_skipped,
         )
     top_status = 'partial' if any(g['status'] == 'partial' for g in result) else 'complete'
     return dict(
-        geographer_version='0.2.0', status=top_status, graphs=result,
+        geographer_version=__version__, status=top_status, graphs=result,
         membership_transitions=membership_transitions,
         retired_graphs=retired_graphs, retirement_skipped=retirement_skipped,
     )
