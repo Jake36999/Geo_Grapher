@@ -12,7 +12,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def test_release_version_is_consistent():
     import geographer
     version=tomllib.loads((ROOT/'pyproject.toml').read_text())['project']['version']
-    assert version==geographer.__version__=='0.3.0'
+    assert version==geographer.__version__=='0.3.1'
 
 def test_stable_contract_manifest_covers_every_contract_byte():
     base=ROOT/'contracts/v1.1'
