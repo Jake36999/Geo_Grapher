@@ -31,6 +31,22 @@ test('add folder: read it, review the folder map, untick a part, ingest; the new
  expect(errors).toEqual([]);
 });
 
+test('with two attached folders the picker can start from either one',async({page})=>{
+ const errors=watch(page);
+ await page.goto('/');await expect(page.getByRole('searchbox',{name:'Search entities'})).toBeEnabled();
+ await showBuildMode(page);
+ await page.getByRole('button',{name:'Add folder…'}).click();
+ const panel=page.getByRole('region',{name:'Add folder'});
+ const roots=panel.getByRole('list',{name:'Project folders'}).getByRole('button');
+ await expect(roots).toHaveCount(2);
+ await expect(panel.getByTestId('ingest-path')).not.toContainText('ws2');
+ await roots.filter({hasText:/ws2$/}).click();
+ await expect(panel.getByTestId('ingest-path')).toContainText('ws2');
+ await expect(panel.getByRole('list',{name:'Folders'}).getByRole('button',{name:'lib'})).toBeVisible();
+ await expect(roots.filter({hasText:/ws2$/})).toHaveAttribute('aria-pressed','true');
+ expect(errors).toEqual([]);
+});
+
 test('the folder map labels an unlicensed source as cited, never withholds it; the text version copies',async({page,request,context})=>{
  const errors=watch(page);
  await context.grantPermissions(['clipboard-read','clipboard-write']);

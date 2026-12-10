@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeOverrides, asciiMap, buildMap, formatBytes, tags, withRole, type MapPartition, type MapPlan } from "./ingestMap.ts";
+import { activeOverrides, within, asciiMap, buildMap, formatBytes, tags, withRole, type MapPartition, type MapPlan } from "./ingestMap.ts";
 
 const part = (key: string, role: string, subtree: string | null, files: number, extra: Partial<MapPartition> = {}): MapPartition => ({
   key,
@@ -113,4 +113,13 @@ test("only corrections that differ, for parts that will be ingested, are sent", 
   const approved = { residual: true, docs: true, "vendor__no-licence": true, papers: false };
   assert.deepEqual(activeOverrides(plan, roles, approved), { "vendor__no-licence": "current" });
   assert.deepEqual(activeOverrides(plan, {}, approved), {});
+});
+
+test("within: a root and what is inside it, never a sibling that shares its prefix", () => {
+  assert.equal(within("C:/a/ws", "C:/a/ws"), true);
+  assert.equal(within("C:/a/ws/src", "C:/a/ws"), true);
+  assert.equal(within("C:\\a\\ws\\src", "C:\\a\\ws"), true);
+  assert.equal(within("C:/a/ws2", "C:/a/ws"), false);
+  assert.equal(within("C:/a/ws2/lib", "C:/a/ws"), false);
+  assert.equal(within("C:/a/ws/src", "C:/a/ws/"), true);
 });

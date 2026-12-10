@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { json } from "./api";
 import IngestSheet, { type SheetPlan } from "./IngestSheet";
-import { activeOverrides, type RoleOverrides } from "./ingestMap";
+import { activeOverrides, within, type RoleOverrides } from "./ingestMap";
 
 type Plan = SheetPlan & { plan_id: string; plan_version: string };
 type Job = { state: "queued" | "running" | "done" | "failed"; reports: unknown[]; error: string | null };
@@ -47,7 +47,7 @@ export default function WorkspaceIngest({ onIngested, managedBy = "" }: { onInge
     }
   }
   const parent = () => {
-    const root = roots.find((r) => path.startsWith(r));
+    const root = roots.find((r) => within(path, r));
     if (!root || path === root) return undefined;
     return path.replace(/[\\/][^\\/]+$/, "");
   };
@@ -127,6 +127,19 @@ export default function WorkspaceIngest({ onIngested, managedBy = "" }: { onInge
         ))}
       {roots.length > 0 && (
         <>
+          {roots.length > 1 && (
+            // Every attached folder is a starting point: browsing stays inside one, so without
+            // this a library with two project folders could only ever add the first (B4 F-B4-7).
+            <ul aria-label="Project folders">
+              {roots.map((r) => (
+                <li key={r}>
+                  <button aria-pressed={within(path, r)} onClick={() => browse(r)}>
+                    {r}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <p>
             <code data-testid="ingest-path">{path}</code>
           </p>

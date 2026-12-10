@@ -157,3 +157,9 @@ export function asciiMap(plan: MapPlan, roles: RoleOverrides = {}): string {
     .map((r) => `${r.left.padEnd(leftWidth)}${r.label.padEnd(labelWidth)}  ${r.count}`.trimEnd())
     .join("\n");
 }
+
+/** `path` is `root` or inside it ("C:/a/ws2" is not inside "C:/a/ws"). */
+export function within(path: string, root: string): boolean {
+  const r = root.replace(/[\\/]+$/, "");
+  return path === r || path.startsWith(r + "/") || path.startsWith(r + "\\");
+}
